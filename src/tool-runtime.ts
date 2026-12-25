@@ -16,6 +16,7 @@ import { mayHaveBeenApplied, ZulipNoAnswer, type ZulipApi } from "./zulip-api.js
 import { dmChannelIdFor, dmCounterparts, fetchAround, fetchHistory, parseDmChannelId, renderReactions, type HistoryQuery, type ReactionSummary, type ZulipMessage, type ZulipRecipient, editedTrailer } from './history.js';
 import { namePosted, prepareOutgoing, SendRefused, sendMessage, ZULIP_MAX_MESSAGE_LENGTH, type Destination } from "./outgoing.js";
 import type { SentRecord } from "./platforms/adapter.js";
+import { pollContent, pollResults, POLL_READ_TIMEOUT_MS, reconstructPoll, resolvePollOption, within } from "./polls.js";
 import { linkMessages, MessageLinkRefused, type Audience } from "./message-links.js";
 import { parseKey, streamKey, type ChannelKey } from './channel-key.js';
 import type { ChannelIds } from './channel-ids.js';
@@ -43,6 +44,14 @@ export interface ReactionPolicy {
   /** `code`/`type` are Zulip's `emoji_code`/`reaction_type` when known. */
   suppressed(emojiName: string, emojiCode?: string, reactionType?: string): boolean;
 }
+
+export interface PollFilters {
+  streamAllowed(streamName: string): boolean;
+  streamMuted(streamName: string): boolean;
+  dmAllowed(sender: { id: number; email: string }): boolean;
+}
+
+const POLL_TOOLS = new Set(["send_poll", "get_poll_results", "vote_poll"]);
 
 const SHOW_ALL: ReactionPolicy = { suppressed: () => false };
 
@@ -170,6 +179,12 @@ function positiveIdArg(name: string, value: unknown): number {
   return id;
 }
 
+function destinationArgs(args: Record<string, any>): Record<string, any> {
+  const asked = { reply_to: args.reply_to ?? undefined, to: args.to ?? undefined, topic: args.topic ?? undefined, type: args.type ?? undefined };
+  if (asked.reply_to === undefined && (asked.to === undefined || asked.type === undefined)) throw new Error("type and to are required without reply_to");
+  return asked;
+}
+
 function numberOrUndefined(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
@@ -214,11 +229,13 @@ export function toToolCallResult(result: unknown): ToolCallResult {
 
 export class ZulipToolRuntime {
   readonly messageIds: MessageIds;
+  readonly polls: boolean;
   private readonly api: ZulipApi;
   private readonly sessionId: string;
   private readonly monitoredChannels = new Map<string, ChannelState>();
 
   private reactionPolicy: ReactionPolicy = SHOW_ALL;
+  private pollFilters: PollFilters | null = null;
 
   onSent: ((sent: SentRecord) => void) | null = null;
   /** Called BEFORE delete_message is sent (the delete event can arrive before
@@ -313,8 +330,9 @@ export class ZulipToolRuntime {
   constructor(
     private readonly session: ZulipSession,
     private readonly stateDir: string = STATE_DIR,
-    options: { messageIds?: MessageIds; uploader?: Uploader; uploadPolicy?: UploadPolicy; formatTime?: (d: Date) => string; maxMessageLength?: number } = {},
+    options: { messageIds?: MessageIds; uploader?: Uploader; uploadPolicy?: UploadPolicy; formatTime?: (d: Date) => string; maxMessageLength?: number; polls?: boolean } = {},
   ) {
+    this.polls = options.polls === true;
     this.messageIds = options.messageIds ?? LEGACY_IDS;
     this.api = session.api;
     this.sessionId = session.sessionId;
@@ -339,6 +357,10 @@ export class ZulipToolRuntime {
 
   setReactionPolicy(policy: ReactionPolicy): void {
     this.reactionPolicy = policy;
+  }
+
+  setPollFilters(filters: PollFilters): void {
+    this.pollFilters = filters;
   }
 
   private async send(destination: Destination, content: string, args: Record<string, any>, channelId: string) {
@@ -400,6 +422,46 @@ export class ZulipToolRuntime {
     const others = dmCounterparts(recipients, this.session.selfUserId).map((r) => r.id);
     const channelId = dmChannelIdFor(others);
     return { type: message.type, to: ids, topic: undefined, channelId, receipt: { channelId, to_user_ids: others } };
+  }
+
+  private async sendDestination(args: Record<string, any>): Promise<{ destination: Destination; channelId: string; receipt: Record<string, unknown> }> {
+    if (args.reply_to !== undefined) {
+      const { type, to, topic, channelId, receipt } = await this.replyDestination(args);
+      return { destination: { type, to, topic }, channelId, receipt };
+    }
+    const { type, to, topic } = args;
+    if (topic === undefined && (type === "stream" || type === "channel")) {
+      throw new Error("topic is required for a stream message: name one, or use reply_to to answer a message where it is");
+    }
+    const isDm = type === "private" || type === "direct";
+    const channelId = type === "private" && Array.isArray(to) && to.every((t: unknown) => typeof t === "number")
+      ? dmChannelIdFor(to as number[])
+      : `zulip:${Array.isArray(to) ? to.join(",") : String(to)}`;
+    const streamId = !isDm && typeof to === "string" ? (await this.streamIdsByName([to])).get(to) : undefined;
+    if (streamId === undefined) return { destination: { type, to, topic }, channelId, receipt: {} };
+    return { destination: { type, to: streamId, topic }, channelId: this.channelIds?.channelIdOf(streamKey(streamId)) ?? channelId, receipt: {} };
+  }
+
+  private async pollMessage(messageId: number): Promise<any> {
+    const { message } = await this.api.request<{ message?: any }>("GET", `/messages/${messageId}`, `reading poll ${this.messageIds.format(messageId)}`, { apply_markdown: false }, { timeoutMs: POLL_READ_TIMEOUT_MS });
+    if (message?.id !== messageId) throw new Error("Zulip's answer carried no such message");
+    return message;
+  }
+
+  private requirePollVisible(message: any, self: number): void {
+    const filters = this.pollFilters;
+    if (message.type === "stream" && Number.isSafeInteger(message.stream_id) && typeof message.display_recipient === "string") {
+      if (filters && (!filters.streamAllowed(message.display_recipient) || filters.streamMuted(message.display_recipient))) {
+        throw new Error("poll conversation is not visible under the stream read policy");
+      }
+      return;
+    }
+    const parties = message.type === "private" && Array.isArray(message.display_recipient) ? (message.display_recipient as ZulipRecipient[]) : [];
+    if (!parties.some((r) => r.id === self)) throw new Error("poll conversation is not visible");
+    const others = parties.filter((r) => r.id !== self);
+    if (filters && others.length > 0 && !others.some((r) => filters.dmAllowed({ id: r.id, email: r.email ?? "" }))) {
+      throw new Error("poll conversation is not visible under the DM read policy");
+    }
   }
 
   private async historyTarget(channel: string): Promise<{ query: Pick<HistoryQuery, 'dmUserIds' | 'streamId' | 'streamName'>; channel: string; channelId: string | null; isDm: boolean }> {
@@ -473,9 +535,10 @@ export class ZulipToolRuntime {
         console.error(`[zulip-mcp] ${warning}`);
       }
     };
-    const fields = name === 'send_message' ? ['reply_to'] : name === 'fetch_history' ? ['before', 'after']
-      : ['edit_message', 'move_messages', 'delete_message', 'add_reaction', 'remove_reaction', 'fetch_around'].includes(name) ? ['message_id'] : [];
+    const fields = ['send_message', 'send_poll'].includes(name) ? ['reply_to'] : name === 'fetch_history' ? ['before', 'after']
+      : ['edit_message', 'move_messages', 'delete_message', 'add_reaction', 'remove_reaction', 'fetch_around', 'get_poll_results', 'vote_poll'].includes(name) ? ['message_id'] : [];
     try {
+      if (POLL_TOOLS.has(name) && !this.polls) throw new Error(`Unknown tool: ${name}`);
       if (this.messageIds.mode !== 'legacy') {
         for (const field of fields) {
           // Compat preserves padded decimal read anchors and empty/default history cursors.
@@ -488,7 +551,7 @@ export class ZulipToolRuntime {
         }
         if (['send_message', 'send_dm', 'edit_message'].includes(name) && typeof args.content === 'string') validateMessageLinks(prepareOutgoing(args.content), this.messageIds, bare('message-link token'));
       }
-      const result = this.messageIds.project(await this.handleValidatedCall(name, args), ['send_message', 'send_dm'].includes(name));
+      const result = this.messageIds.project(await this.handleValidatedCall(name, args), ['send_message', 'send_dm', 'send_poll'].includes(name));
       return warnings.length && result !== null && typeof result === 'object' && !Array.isArray(result)
         ? { ...result, warnings } : result;
     } catch (error) {
@@ -798,36 +861,61 @@ export class ZulipToolRuntime {
       }
 
       case "send_message": {
-        args = { ...args, reply_to: args.reply_to ?? undefined, to: args.to ?? undefined,
-          topic: args.topic ?? undefined, type: args.type ?? undefined };
-        if (args.reply_to === undefined && (args.to === undefined || args.type === undefined)) throw new Error("type and to are required without reply_to");
+        const asked = destinationArgs(args);
         const hasText = typeof args.content === "string" && args.content.trim() !== "";
         const hasFiles = Array.isArray(args.attachments) && args.attachments.length > 0;
         if (!hasText && !hasFiles) throw new Error("content is required (or at least one attachment)");
-        if (args.reply_to === undefined && args.topic === undefined && (args.type === "stream" || args.type === "channel")) {
-          throw new Error("topic is required for a stream message: name one, or use reply_to to answer a message where it is");
-        }
-        const reply = args.reply_to !== undefined ? await this.replyDestination(args) : undefined;
-        if (reply) args = { ...args, type: reply.type, to: reply.to, topic: reply.topic };
-        const isDm = args.type === "private" || args.type === "direct";
-        let channelId = reply?.channelId ?? (args.type === "private" && Array.isArray(args.to) && args.to.every((t: unknown) => typeof t === "number")
-          ? dmChannelIdFor(args.to as number[])
-          : `zulip:${Array.isArray(args.to) ? args.to.join(",") : String(args.to ?? "")}`);
-        if (!reply && !isDm && typeof args.to === "string") {
-          const streamId = (await this.streamIdsByName([args.to])).get(args.to);
-          if (streamId !== undefined) {
-            channelId = this.channelIds?.channelIdOf(streamKey(streamId)) ?? channelId;
-            args = { ...args, to: streamId };
-          }
-        }
-        const { chunks, last, uploaded } = await this.send({ type: args.type, to: args.to, topic: args.topic }, hasText ? args.content : "", args, channelId);
+        const { destination, channelId, receipt } = await this.sendDestination(asked);
+        const { chunks, last, uploaded } = await this.send(destination, hasText ? args.content : "", args, channelId);
         const ids = chunks.map((c) => c.id);
         return {
           ...last,
-          ...(reply ? reply.receipt : {}),
+          ...receipt,
           ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
           ...(ids.length > 1 ? { ids, note: `Sent as ${ids.length} messages (content exceeded the realm's message length).` } : {}),
         };
+      }
+
+      case "send_poll": {
+        const content = pollContent(args.question, args.options);
+        if ([...content].length > this.maxMessageLength) throw new Error("poll exceeds the message length limit; polls cannot be split");
+        const { destination, channelId, receipt } = await this.sendDestination(destinationArgs(args));
+        const sent = await api.request<{ id: number }>("POST", "/messages", "sending poll", { ...destination, content });
+        this.onSent?.({ messageId: String(sent.id), channelId, content });
+        return { ...sent, ...receipt };
+      }
+
+      case "get_poll_results": {
+        const messageId = positiveIdArg("message_id", args.message_id);
+        const message = await this.pollMessage(messageId);
+        const poll = reconstructPoll(message.submessages);
+        if (!poll) throw new Error("message has no supported poll widget");
+        const members = await within(this.members()).catch(() => []);
+        const names = new Map<number, string>(members.map((u: any) => [u.user_id, u.full_name]));
+        return pollResults(messageId, poll, (id) => names.get(id));
+      }
+
+      case "vote_poll": {
+        const messageId = positiveIdArg("message_id", args.message_id);
+        if (typeof args.option !== "string" || !args.option) throw new Error("option must be a nonempty option key or exact text");
+        if (args.vote !== undefined && typeof args.vote !== "boolean") throw new Error("vote must be a boolean");
+        const message = await this.pollMessage(messageId);
+        const self = this.session.selfUserId;
+        if (self === null) throw new Error("this bot's user id is unavailable");
+        this.requirePollVisible(message, self);
+        const poll = reconstructPoll(message.submessages, self);
+        if (!poll) throw new Error("message has no supported poll widget");
+        const option = resolvePollOption(poll, args.option);
+        const voted = option.voters.has(self);
+        const vote: boolean = args.vote ?? !voted;
+        if (vote !== voted) {
+          await api.request("POST", "/submessage", "voting in poll", {
+            message_id: messageId,
+            msg_type: "widget",
+            content: JSON.stringify({ type: "vote", key: option.key, vote: vote ? 1 : -1 }),
+          });
+        }
+        return { message_id: messageId, key: option.key, text: option.text, vote };
       }
 
       case "send_dm": {

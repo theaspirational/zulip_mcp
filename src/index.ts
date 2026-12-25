@@ -14,6 +14,7 @@ import { FiltersPlane } from './filters.js';
 import { DEFAULT_BACKSCROLL, ZulipAdapter } from './platforms/zulip.js';
 import { StreamDirectory } from './stream-directory.js';
 import { DEFAULT_CATCHUP_LIMIT, ZulipMcplServer } from './server.js';
+import { pollsEnabled } from './polls.js';
 import { DEFAULT_MISSED_BLOCK_MAX_CHARS } from './delivery.js';
 import { ZulipToolRuntime } from './tool-runtime.js';
 import { LOCAL_FILES_SUPPORTED, createZulipUploader, resolveUploadPolicy } from './uploads.js';
@@ -99,6 +100,7 @@ async function main(): Promise<void> {
   const maxMessageLength = maxMessageLengthFromEnv();
   const directory = new StreamDirectory();
   void subscribeConfigured(session.api, directory, process.env.ZULIP_SUBSCRIBE);
+  const polls = pollsEnabled();
   const adapter = new ZulipAdapter(session.api, session, {
     messageIds,
     directory,
@@ -110,8 +112,9 @@ async function main(): Promise<void> {
     filters,
     maxMessageLength,
     contextPosition: contextPositionFromEnv(),
+    polls,
   });
-  const tools = new ZulipToolRuntime(session, stateDir, { uploader, uploadPolicy, formatTime, maxMessageLength, messageIds });
+  const tools = new ZulipToolRuntime(session, stateDir, { uploader, uploadPolicy, formatTime, maxMessageLength, messageIds, polls });
   tools.setReactionPolicy({
     suppressed: (name, code, type) => filters.reactionSuppressed(name, code, type),
   });

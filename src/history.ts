@@ -27,6 +27,7 @@ export interface ZulipRawMessage {
   last_edit_timestamp?: number;
   /** Unix seconds of the last topic or stream move (Zulip 10+); absent when never moved. */
   last_moved_timestamp?: number;
+  submessages?: unknown;
 }
 
 export interface ReactionSummary {

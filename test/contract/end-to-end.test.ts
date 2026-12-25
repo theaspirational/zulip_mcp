@@ -97,6 +97,11 @@ async function registered(host: McplConnection, channelId: string): Promise<void
   }, `${channelId} to be registered`);
 }
 
+async function callTool(host: McplConnection, name: string, args: Record<string, unknown>): Promise<{ refused: boolean; text: string }> {
+  const result = (await host.sendRequest('tools/call', { name, arguments: args })) as { isError?: boolean; content: { text: string }[] };
+  return { refused: result.isError === true, text: result.content.map((c) => c.text).join('\n') };
+}
+
 test('end to end: a second user\'s message reaches the host, and the host\'s plain answer lands in its topic', async () => {
   const stream = await newStream(env, 'e2e');
   const topic = 'the question';
@@ -283,6 +288,45 @@ test('end to end: on a closed channel, an edit that adds the bot\'s mention to a
     assert.deepEqual(about(unseen.id), [], 'and the host gets nothing for it');
   } finally {
     if (queueId !== null) await bot.call('DELETE', 'events', { queue_id: queueId });
+    await stop();
+  }
+});
+
+test('end to end: a poll sent with send_poll takes a second user\'s vote, which is pushed to the host, and the bot\'s own, which isn\'t; get_poll_results reads both', async () => {
+  const stream = await newStream(env, 'e2e-poll');
+  const [botId, userId] = [await bot.myId(), await user.myId()];
+  const { host, pushed, stop } = await serve({ ZULIP_POLLS: '1' });
+  const votes = () => pushed.map((p) => p.origin as Record<string, unknown>).filter((o) => o.pollVote === true);
+  const votedBy = async (pollId: number) => {
+    const read = await callTool(host, 'get_poll_results', { message_id: pollId });
+    assert.equal(read.refused, false, read.text);
+    const { question, options } = JSON.parse(read.text) as { question: string; options: { key: string; text: string; count: number; voters: { id: number }[] }[] };
+    assert.equal(question, 'Ship it?');
+    for (const o of options) assert.equal(o.count, o.voters.length);
+    return options.map((o) => [o.key, o.text, o.voters.map((v) => v.id)]);
+  };
+  try {
+    await registered(host, `zulip:${stream}`);
+    const sent = await callTool(host, 'send_poll', { type: 'stream', to: stream, topic: 'release', question: 'Ship it?', options: ['Yes', 'Not yet'] });
+    assert.equal(sent.refused, false, sent.text);
+    const pollId = JSON.parse(sent.text).id as number;
+    assert.deepEqual(await votedBy(pollId), [['canned,0', 'Yes', []], ['canned,1', 'Not yet', []]], 'Zulip made the message a poll');
+
+    const vote = (value: 1 | -1) => user.ok('POST', 'submessage', { message_id: pollId, msg_type: 'widget', content: JSON.stringify({ type: 'vote', key: 'canned,0', vote: value }) });
+    await vote(1);
+    const heard = await until(() => votes().find((o) => o.action === 'vote'), 'the second user\'s vote pushed to the host');
+    assert.deepEqual([heard.pollMessageId, heard.optionText, heard.voterId, heard.topic], [pollId, 'Yes', userId, 'release']);
+    assert.deepEqual(await votedBy(pollId), [['canned,0', 'Yes', [userId]], ['canned,1', 'Not yet', []]]);
+
+    const own = await callTool(host, 'vote_poll', { message_id: pollId, option: 'Not yet' });
+    assert.equal(own.refused, false, own.text);
+    assert.deepEqual(await votedBy(pollId), [['canned,0', 'Yes', [userId]], ['canned,1', 'Not yet', [botId]]]);
+
+    await vote(-1);
+    await until(() => votes().find((o) => o.action === 'unvote'), 'the second user\'s withdrawn vote pushed to the host');
+    assert.deepEqual(votes().map((o) => [o.voterId, o.action]), [[userId, 'vote'], [userId, 'unvote']], 'nothing for the bot\'s own vote');
+    assert.deepEqual(await votedBy(pollId), [['canned,0', 'Yes', []], ['canned,1', 'Not yet', [botId]]]);
+  } finally {
     await stop();
   }
 });

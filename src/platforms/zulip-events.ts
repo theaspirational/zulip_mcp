@@ -11,6 +11,7 @@
 import type { PlatformSystemEvent, OnSystemEvent } from './adapter.js';
 import { isRefusal, LONG_TIMEOUT_MS, refusalFacts, refusalText, retryDelayMs, ZulipNoAnswer, type ZulipApi } from '../zulip-api.js';
 import type { StreamDirectory, ZulipStreamEvent } from '../stream-directory.js';
+import type { WidgetSubmessage } from '../polls.js';
 
 export interface ZulipEventMessage {
   id: number;
@@ -107,11 +108,14 @@ export type ZulipMessageChange =
 
 export type OnZulipMessageChange = (change: ZulipMessageChange) => void;
 
+export type OnZulipSubmessage = (submessage: WidgetSubmessage) => void;
+
 export interface ZulipRetrieveResponse {
   events?: ({ id: number; type: string; message?: ZulipEventMessage; flags?: string[] }
     & Partial<ZulipReactionEvent>
     & Partial<ZulipUpdateMessageEvent>
-    & Partial<ZulipDeleteMessageEvent>)[];
+    & Partial<ZulipDeleteMessageEvent>
+    & { submessage_id?: number; sender_id?: number; msg_type?: string })[];
 }
 
 export interface ZulipEventLoopOptions {
@@ -175,10 +179,11 @@ export class ZulipEventLoop {
     onSystemEvent?: OnSystemEvent,
     onReaction?: OnZulipReaction,
     onChange?: OnZulipMessageChange,
+    onSubmessage?: OnZulipSubmessage,
   ): Promise<void> {
     while (!this.stopped) {
       try {
-        await this.pollLoop(api, onMessage, onSystemEvent, onReaction, onChange);
+        await this.pollLoop(api, onMessage, onSystemEvent, onReaction, onChange, onSubmessage);
       } catch (error) {
         if (this.stopped) return;
         console.error('Zulip event loop error, restarting in 5s:', error);
@@ -198,6 +203,7 @@ export class ZulipEventLoop {
     onSystemEvent?: OnSystemEvent,
     onReaction?: OnZulipReaction,
     onChange?: OnZulipMessageChange,
+    onSubmessage?: OnZulipSubmessage,
   ): Promise<void> {
     // Zulip delivers exactly the registered types: without 'update_message'
     // and 'delete_message' an edit to a message the agent was mentioned in
@@ -211,7 +217,7 @@ export class ZulipEventLoop {
     // for them, keep the stream directory: the list's place among the events
     // is this queue's first event id.
     const registration = await api.requestAnswer<{ queue_id?: unknown; last_event_id: number; streams?: unknown }>('POST', '/register', {
-      event_types: ['message', 'reaction', 'update_message', 'delete_message', 'stream'],
+      event_types: ['message', 'reaction', 'update_message', 'delete_message', 'stream', ...(onSubmessage ? ['submessage'] : [])],
       all_public_streams: true,
       apply_markdown: false,
       client_capabilities: { notification_settings_null: false, bulk_message_deletion: true },
@@ -304,6 +310,21 @@ export class ZulipEventLoop {
 
           if (event.type === 'stream') {
             this.directory?.applyEvent(event as ZulipStreamEvent);
+            continue;
+          }
+
+          if (event.type === 'submessage') {
+            try {
+              onSubmessage?.({
+                id: Number(event.submessage_id),
+                message_id: event.message_id,
+                sender_id: Number(event.sender_id),
+                msg_type: String(event.msg_type),
+                content: String(event.content),
+              });
+            } catch (handlerError) {
+              console.error('Zulip event loop: onSubmessage handler threw:', handlerError);
+            }
             continue;
           }
 

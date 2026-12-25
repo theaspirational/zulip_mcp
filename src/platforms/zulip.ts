@@ -13,9 +13,11 @@ import type {
   MessageChangeEvent,
   OnIncomingMessage,
   OnMessageChange,
+  OnPollVote,
   OnReaction,
   OnSystemEvent,
   PlatformAdapter,
+  PollVoteEvent,
   PublishResult,
   ReactionEvent,
   RoutingHints,
@@ -23,6 +25,7 @@ import type {
 } from './adapter.js';
 import { ZulipEventLoop, type ZulipMessageChange } from './zulip-events.js';
 import { cleanMarkdown } from '../content.js';
+import { applyPollUpdate, parsePollSubmessage, PollLookups, PollUsers, reconstructPoll, type WidgetSubmessage } from '../polls.js';
 import { DEFAULT_CONTEXT_POSITION, type ContextPosition } from '../feature-sets.js';
 import { namePosted, NothingToSend, SendRefused, sendMessage, ZULIP_MAX_MESSAGE_LENGTH, type Destination } from '../outgoing.js';
 import { LEGACY_IDS, type MessageIds } from '../message-ids.js';
@@ -141,6 +144,7 @@ export interface ZulipAdapterOptions {
   uploadPolicy?: UploadPolicy;
   formatTime?: (d: Date) => string;
   contextPosition?: ContextPosition;
+  polls?: boolean;
 }
 
 export const DEFAULT_BACKSCROLL = 500;
@@ -189,6 +193,9 @@ export class ZulipAdapter implements PlatformAdapter {
   private movedAway = new Map<number, number>();
   private readonly changeOf = new WeakMap<ChangeEntry, ZulipMessageChange>();
   private placing = 0;
+  private readonly polls: boolean;
+  private readonly pollLookups = new PollLookups();
+  private readonly pollUsers = new PollUsers();
   private placed: Promise<void> = Promise.resolve();
 
   constructor(
@@ -198,6 +205,7 @@ export class ZulipAdapter implements PlatformAdapter {
   ) {
     this.messageIds = options.messageIds ?? LEGACY_IDS;
     this.identity = identity;
+    this.polls = options.polls === true;
     this.backscrollDefault = options.backscrollDefault ?? DEFAULT_BACKSCROLL;
     this.backscrollLimits = options.backscrollLimits ?? new Map();
     this.filters = options.filters ?? ALLOW_ALL;
@@ -932,6 +940,7 @@ export class ZulipAdapter implements PlatformAdapter {
     onSystemEvent?: OnSystemEvent,
     onReaction?: OnReaction,
     onMessageChange?: OnMessageChange,
+    onPollVote?: OnPollVote,
   ): void {
     const loop = this.eventLoop = new ZulipEventLoop({ directory: this.directory, messageIds: this.messageIds });
     const current = () => this.eventLoop === loop;
@@ -981,6 +990,13 @@ export class ZulipAdapter implements PlatformAdapter {
           this.inOrder(current, async () => emit(await this.locate(ev.message_id)));
         }
       : undefined;
+    const submessageHandler = this.polls && onPollVote
+      ? (s: WidgetSubmessage) => {
+          if (!Number.isSafeInteger(s.message_id) || !Number.isSafeInteger(s.id) || parsePollSubmessage(s)?.type !== 'vote') return;
+          if (this.identity.selfUserId !== null && s.sender_id === this.identity.selfUserId) return;
+          onPollVote({ key: this.seen.get(s.message_id!)?.key ?? null, ready: () => this.onPollVote(s) });
+        }
+      : undefined;
     loop.start(this.api, (_streamName, msg, flags) => {
       const raw = { ...(msg as ZulipRawMessage), flags };
       const m = normalizeMessage(raw);
@@ -990,9 +1006,50 @@ export class ZulipAdapter implements PlatformAdapter {
         const placed = await this.keyFor(m, raw);
         if (placed !== null && current()) this.handOn(raw, m, placed, onMessage);
       });
-    }, onSystemEvent, reactionHandler, changeHandler).catch(error => {
+    }, onSystemEvent, reactionHandler, changeHandler, submessageHandler).catch(error => {
       console.error('Zulip event loop failed:', error);
     });
+  }
+
+  private async onPollVote(s: WidgetSubmessage): Promise<PollVoteEvent | null> {
+    const update = parsePollSubmessage(s);
+    if (update?.type !== 'vote') return null;
+    const pollId = s.message_id!;
+    let raw: ZulipRawMessage;
+    let user: Awaited<ReturnType<PollUsers['find']>>;
+    try {
+      [raw, user] = await Promise.all([this.pollLookups.message(this.api, pollId), this.pollUsers.find(this.api, update.voterId)]);
+    } catch (err) {
+      console.error(`[zulip-mcp] dropping a vote on poll ${pollId}:`, (err as Error).message);
+      return null;
+    }
+    const poll = applyPollUpdate(reconstructPoll(raw.submessages), update);
+    const option = poll?.options.get(update.key);
+    if (!poll || !option) return null;
+    const m = normalizeMessage(raw);
+    const key = await this.keyFor(m, raw);
+    if (key === null) return null;
+    const party = m.recipients.find((r) => r.id === update.voterId);
+    const voterEmail = user?.email || party?.email || '';
+    if (m.isDm && !this.filters.dmAllowed({ id: update.voterId, email: voterEmail })) return null;
+    const newChannel = m.isDm ? this.describeDm(m) : this.streamDescriptor(streamIdOfKey(key)!);
+    return {
+      key,
+      pollId: String(pollId),
+      submessageId: String(s.id),
+      question: poll.question,
+      optionKey: option.key,
+      optionText: option.text,
+      action: update.action,
+      voterId: String(update.voterId),
+      voterName: user?.name ?? party?.full_name ?? `user ${update.voterId}`,
+      voterEmail,
+      topic: m.topic,
+      isDM: m.isDm,
+      onOwnMessage: this.identity.selfUserId !== null && m.authorId === this.identity.selfUserId,
+      timestamp: new Date(),
+      ...(newChannel ? { newChannel } : {}),
+    };
   }
 
   private handOn(raw: ZulipRawMessage, m: ZulipMessage, key: ChannelKey, onMessage: OnIncomingMessage): void {

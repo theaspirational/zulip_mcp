@@ -23,6 +23,7 @@ export const DEFAULT_CONTEXT_POSITION: ContextPosition = 'beforeUser';
 export interface FeatureSetOptions {
   typing: boolean;
   contextPosition?: ContextPosition;
+  polls?: boolean;
 }
 
 /**
@@ -57,6 +58,14 @@ export const ZULIP_TAG_ONTOLOGY: TagOntology = {
   open: true,
 };
 
+const POLL_TAG_ONTOLOGY: TagOntology = {
+  ...ZULIP_TAG_ONTOLOGY,
+  tags: {
+    ...ZULIP_TAG_ONTOLOGY.tags,
+    'zulip:poll-vote': { desc: 'A poll vote or unvote, with fresh message placement; data only.', facet: 'lifecycle' },
+  },
+};
+
 export function buildFeatureSets(options: FeatureSetOptions): Record<string, FeatureSetDeclaration> {
   const messagingUses: CapabilityPath[] = [
     'channels.register',
@@ -76,7 +85,7 @@ export function buildFeatureSets(options: FeatureSetOptions): Record<string, Fea
       description: 'Real-time Zulip message delivery and channel management',
       uses: messagingUses,
       rollback: true,
-      tagOntology: ZULIP_TAG_ONTOLOGY,
+      tagOntology: options.polls ? POLL_TAG_ONTOLOGY : ZULIP_TAG_ONTOLOGY,
     },
     [HISTORY_FEATURE_SET]: {
       description: 'Read back through Zulip stream history',
@@ -125,6 +134,8 @@ export function featureSetForTool(toolName: string): string | undefined {
   switch (toolName) {
     case 'send_message':
     case 'send_dm':
+    case 'send_poll':
+    case 'vote_poll':
     case 'upload_file':
     case 'edit_message':
     case 'move_messages':
@@ -146,6 +157,7 @@ export function featureSetForTool(toolName: string): string | undefined {
     case 'fetch_around':
     case 'get_channel_history':
     case 'get_unread_messages':
+    case 'get_poll_results':
       return HISTORY_FEATURE_SET;
     default:
       return undefined;

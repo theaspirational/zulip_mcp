@@ -42,13 +42,14 @@ import type { AttachmentRef } from './content.js';
 import { agentLineTimeFormatter } from './timezone.js';
 import { CapabilityGrant } from './grant.js';
 import { StateTracker } from './state.js';
-import type { ChangeEntry, IncomingEntry, MessageChangeEvent, PlatformAdapter, PlatformSystemEvent, ReactionEvent } from './platforms/adapter.js';
+import type { ChangeEntry, IncomingEntry, MessageChangeEvent, PlatformAdapter, PlatformSystemEvent, PollVoteEntry, PollVoteEvent, ReactionEvent } from './platforms/adapter.js';
 import { messageLineHead } from './message-line.js';
 import { CHAT_TAGS } from '@animalabs/mcpl-core';
 import type { ReactionSummary } from './history.js';
 import { describe, LEGACY_IDS, idToolDefinitions, messageIdServerInfo, type MessageIds } from './message-ids.js';
 import { logDiagnostic, hasLoggedDiagnostic, agentSafeError } from './agent-errors.js';
-import { toolDefinitions } from './tools.js';
+import { toolDefinitionsFor } from './tools.js';
+import { within } from './polls.js';
 import { withToolClasses } from './tool-classes.js';
 import { toToolCallResult, type FollowSeen, type ToolCallResult, type ZulipToolRuntime } from './tool-runtime.js';
 
@@ -215,6 +216,7 @@ export class ZulipMcplServer {
     const manifest = buildServerCapabilities({
       typing: typeof adapter.sendTyping === 'function',
       contextPosition: adapter.contextPosition,
+      polls: tools.polls,
     });
 
     // The manifest is what `initialize` presents (§5.1) and what `mcpl/manifest`
@@ -263,6 +265,7 @@ export class ZulipMcplServer {
     // without an actor; the adapter recognises its own.
     this.tools.onDeleted = (messageId) => this.adapter.noteSelfDeleted?.(Number(messageId));
     this.tools.onDeleteFailed = (messageId) => this.adapter.forgetSelfDeleted?.(Number(messageId));
+    if (this.filters && this.tools.polls) this.tools.setPollFilters(this.filters);
     this.tools.answerHints = {
       followed: (key) => this.channelManager.hintsOf(key),
       follow: (key, from, readTopic, topic) => this.followInLane(key, from, readTopic, topic),
@@ -567,7 +570,7 @@ export class ZulipMcplServer {
 
         case 'tools/list':
           // MCPL RFC-008: each tool carries its class in _meta['mcpl/class'].
-          conn.sendResponse(req.id, { tools: withToolClasses(idToolDefinitions(toolDefinitions, this.messageIds)) });
+          conn.sendResponse(req.id, { tools: withToolClasses(idToolDefinitions(toolDefinitionsFor({ polls: this.tools.polls }), this.messageIds)) });
           break;
 
         case 'tools/call': {
@@ -2267,6 +2270,7 @@ export class ZulipMcplServer {
         }
         lane.enter((ctx) => this.runChange(ctx, entry, rest, silent), { kind: 'change', about: rest });
       },
+      (entry) => this.enterPollVote(entry),
     );
   }
 
@@ -2303,6 +2307,62 @@ export class ZulipMcplServer {
         onOwnMessage: ev.onOwnMessage,
       });
     }
+  }
+
+  private enterPollVote(entry: PollVoteEntry): void {
+    const lanes = this.lanes;
+    if (!lanes) return;
+    const enter = (vote: PollVoteEvent) => lanes.lane(vote.key).enter((ctx) => this.onPollVote(ctx, vote));
+    if (entry.key === null) {
+      within(entry.ready()).then(
+        (vote) => { if (vote !== null) enter(vote); },
+        (err) => { console.error('[zulip-mcp] could not place a poll vote:', (err as Error).message); },
+      );
+      return;
+    }
+    lanes.lane(entry.key).enter(async (ctx) => {
+      const vote = await entry.ready();
+      if (vote === null || ctx.ended) return;
+      if (vote.key === entry.key) return this.onPollVote(ctx, vote);
+      enter(vote);
+    });
+  }
+
+  private onPollVote(ctx: Ctx, vote: PollVoteEvent, announce = true): void {
+    if (ctx.ended || !this.mcplActive || !this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) return;
+    if (this.isMuted(vote.key) || !this.isAllowed(vote.key)) return;
+    if (announce && vote.newChannel && this.ids.heldIdOf(vote.key) === undefined) {
+      void this.channelManager.registerAdditional([vote.newChannel]);
+      ctx.lane.enterFirst((c) => this.onPollVote(c, vote, false));
+      return;
+    }
+    const metadata = {
+      pollVote: true,
+      pollMessageId: Number(vote.pollId),
+      optionKey: vote.optionKey,
+      optionText: vote.optionText,
+      voterId: Number(vote.voterId),
+      action: vote.action,
+      question: vote.question,
+      onOwnMessage: vote.onOwnMessage,
+      topic: vote.topic,
+      isDM: vote.isDM,
+      senderEmail: vote.voterEmail,
+      attributed: true,
+    };
+    const verb = vote.action === 'vote' ? 'voted' : 'unvoted';
+    const message: KeyedMessage = {
+      key: vote.key,
+      messageId: `poll:${vote.pollId}:${vote.submessageId}`,
+      threadId: vote.topic || undefined,
+      author: { id: vote.voterId, name: vote.voterName },
+      timestamp: vote.timestamp.toISOString(),
+      content: [{ type: 'text', text: `[poll vote] ${vote.voterName} ${verb} '${vote.optionText}' on poll ${this.messageIds.format(vote.pollId)} '${vote.question}'` }],
+      tags: ['zulip:poll-vote', vote.onOwnMessage ? CHAT_TAGS.addressed : CHAT_TAGS.ambient],
+      metadata,
+    };
+    if (this.channelManager.isKeyOpen(vote.key)) ctx.w.channels.onIncomingMessage(vote.key, message);
+    else if (vote.onOwnMessage) void this.pushEvent(message, `zulip_${message.messageId}`, metadata);
   }
 
   private reactionShown(ev: ReactionEvent): boolean {
@@ -2576,7 +2636,7 @@ function numericId(m: { messageId: string }): number | null {
 
 function senderOf(m: KeyedMessage): { id: number; email: string } | null {
   const meta = (typeof m.metadata === 'object' && m.metadata !== null ? m.metadata : {}) as Record<string, unknown>;
-  if (meta.system === true || meta.reaction === true || meta.missed === true || typeof meta.change === 'string') return null;
+  if (meta.system === true || meta.reaction === true || meta.pollVote === true || meta.missed === true || typeof meta.change === 'string') return null;
   const id = Number(m.author?.id);
   if (!Number.isFinite(id)) return null;
   return { id, email: typeof meta.senderEmail === 'string' ? meta.senderEmail : '' };

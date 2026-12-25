@@ -60,13 +60,21 @@ export const TOOL_CLASSES: Record<string, readonly ToolClass[]> = {
   channel_missed: ['control'],
 };
 
+export const POLL_TOOL_CLASSES: Record<string, readonly ToolClass[]> = {
+  send_poll: ['comms'],
+  get_poll_results: ['comms'],
+  vote_poll: ['comms'],
+};
+
+const ALL_TOOL_CLASSES = { ...TOOL_CLASSES, ...POLL_TOOL_CLASSES };
+
 export const UNCLASSED: ReadonlySet<string> = new Set<string>();
 
 export function withToolClasses<T extends { name: string; _meta?: Record<string, unknown> }>(
   tools: readonly T[],
 ): T[] {
   return tools.map((tool) => {
-    if (!Object.hasOwn(TOOL_CLASSES, tool.name)) return tool;
-    return { ...tool, _meta: { ...tool._meta, 'mcpl/class': [...TOOL_CLASSES[tool.name]] } };
+    if (!Object.hasOwn(ALL_TOOL_CLASSES, tool.name)) return tool;
+    return { ...tool, _meta: { ...tool._meta, 'mcpl/class': [...ALL_TOOL_CLASSES[tool.name]] } };
   });
 }

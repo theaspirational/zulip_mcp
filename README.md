@@ -207,6 +207,7 @@ are likely to touch:
 | `ZULIP_UPLOAD_MAX_BYTES` | realm's cap, else 25 MiB | Per-file ceiling for outbound uploads; the realm's `max_file_upload_size_mib` is read at start. A message carries at most 10 files within 4× this |
 | `AGENT_TIMEZONE`, `AGENT_TIMESTAMP_STYLE` | system, `full` | Agent-visible time on every message line: delivery, `<missed>`, injected history, `fetch_history` |
 | `MCPL_CONTEXT_POSITION` | `beforeUser` | The position the `zulip.context` injection is declared at: `beforeUser` or `afterUser` (see *MCPL host*) |
+| `ZULIP_POLLS` | off | `1` turns on the poll tools and vote notifications (see *Polls*) |
 | `MCPL_ENABLED` | true | `false` forces plain-MCP mode even for MCPL hosts |
 
 ### Realm-tagged message IDs (opt-in)
@@ -385,6 +386,33 @@ The push changes no delivery record: no watermark moves, and no id is held.
 So a later catch-up can offer the message again. On Zulip 12.4, when the bot
 isn't subscribed to the stream, the host gets neither the message nor a line.
 
+### Polls
+
+`ZULIP_POLLS=1` adds three tools and the votes themselves; any other value
+leaves all of it out.
+
+- `send_poll`: a `question` and at least two single-line `options`, with
+  `send_message`'s destination (`type`/`to`/`topic`, or `reply_to`). It posts
+  one `/poll` message as written; a poll over the message length is refused,
+  never split.
+- `get_poll_results(message_id)`: the question, and each option's key, text,
+  count and voters.
+- `vote_poll(message_id, option, vote?)`: `option` is a key or an option's
+  exact text. Without `vote` it toggles the bot's vote.
+
+A vote arrives tagged `zulip:poll-vote`, with the poll, the option and the
+voter in `metadata`. A vote on the bot's own poll is `chat:addressed` and is
+pushed when its channel is closed; any other is `chat:ambient` and comes on an
+open channel only. The bot's own votes are left out. Votes move no watermark, count in no missed tally and don't
+change where a plain answer goes. The stream and DM filters apply to them.
+
+Each vote is placed by a fresh read of its poll. When the server has seen the
+poll, the vote keeps its place among that channel's messages. When it hasn't,
+or the poll has moved, the vote goes behind what waits on the channel the poll
+is in now. A vote whose read gets no answer in 3 seconds is dropped with a line
+on stderr, and so is a vote in a burst of more than 20: `get_poll_results` has
+the count either way.
+
 ## Channels
 
 | Channel id | What it is |
@@ -529,6 +557,9 @@ file, or remove it to re-seed from the environment.
 `send_message`, `send_dm` (by name, email, or id), `upload_file`,
 `edit_message`, `move_messages`, `delete_message`, `add_reaction`,
 `remove_reaction`.
+
+**Polls** (with `ZULIP_POLLS=1`)
+`send_poll`, `get_poll_results`, `vote_poll`.
 
 `send_message` accepts an integer `reply_to` message ID (integer-valued strings also work): `{"reply_to":12345,"content":"Thanks!"}`.
 Replies use the message's current stream/topic or complete DM recipient list, without quoting it.

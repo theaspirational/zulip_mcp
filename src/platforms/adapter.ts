@@ -107,6 +107,31 @@ export interface ChangeEntry {
 
 export type OnMessageChange = (entry: ChangeEntry) => void;
 
+export interface PollVoteEvent {
+  key: ChannelKey;
+  pollId: string;
+  submessageId: string;
+  question: string;
+  optionKey: string;
+  optionText: string;
+  action: 'vote' | 'unvote';
+  voterId: string;
+  voterName: string;
+  voterEmail: string;
+  topic: string;
+  isDM: boolean;
+  onOwnMessage: boolean;
+  timestamp: Date;
+  newChannel?: ChannelDescriptor;
+}
+
+export interface PollVoteEntry {
+  key: ChannelKey | null;
+  ready(): Promise<PollVoteEvent | null>;
+}
+
+export type OnPollVote = (entry: PollVoteEntry) => void;
+
 export interface ChannelHistoryQuery {
   limit: number;
   quoteLookupBudget?: { remainingMs: number };
@@ -176,6 +201,7 @@ export interface PlatformAdapter {
     onSystemEvent?: OnSystemEvent,
     onReaction?: OnReaction,
     onMessageChange?: OnMessageChange,
+    onPollVote?: OnPollVote,
   ): void;
 
   stopEvents(): void;
