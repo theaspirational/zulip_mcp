@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChannelKey } from './channel-key.js';
 
 export interface JobInfo {
@@ -246,6 +247,7 @@ export class Lanes<W> {
   private readonly holdsAll = new Set<Promise<void>>();
   private waitingMessageCount = 0;
   private quietWaiters: (() => void)[] = [];
+  private readonly outsideScopes = AsyncLocalStorage.snapshot();
   private ended = false;
   readonly #w: W;
   readonly #moments: Moments<W>;
@@ -320,7 +322,7 @@ export class Lanes<W> {
   }
 
   changed(lane: Lane<W>): void {
-    queueMicrotask(() => {
+    queueMicrotask(() => this.outsideScopes(() => {
       const started = lane.pump();
       if (started) {
         this.runningJobs.add(started);
@@ -328,7 +330,7 @@ export class Lanes<W> {
       }
       this.offerTurn();
       this.wakeQuietWaiters();
-    });
+    }));
   }
 
   entered(lane: Lane<W>, id: number): void {

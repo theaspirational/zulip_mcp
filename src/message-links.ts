@@ -60,6 +60,7 @@ import { LEGACY_IDS, type MessageIds } from './message-ids.js';
 import { agentSafeError } from './agent-errors.js';
 import { CODE, HEADING, RULE, expandTabs, markdownBlocks, nextMatching } from './markdown-blocks.js';
 import { tableTest } from './tables.js';
+import { StreamPolicyError } from './refusals.js';
 import { ZulipNoAnswer, isRefusal, type ZulipApi } from './zulip-api.js';
 
 const TOKEN = /\[\[msg:((?:(?!\[\[msg:)[^\r\n])*?)\]\]/g;
@@ -256,8 +257,8 @@ export function audienceOf(destination: { type: unknown; to: unknown }): Audienc
 export type Unlinkable = 'refuse' | 'as-typed';
 
 export class MessageLinkRefused extends Error {
-  constructor(readonly reasons: string[]) {
-    super(reasons.join(' '));
+  constructor(readonly reasons: string[], cause?: unknown) {
+    super(reasons.join(' '), cause === undefined ? undefined : { cause });
     this.name = 'MessageLinkRefused';
   }
 }
@@ -352,7 +353,11 @@ export async function linkMessages(
     try {
       outcomes.set(key, { digits: token.digits, outcome: await decide(token.digits) });
     } catch (err) {
-      if (unlinkable === 'refuse') throw agentSafeError(new MessageLinkRefused([`[[msg:${token.digits}]] can't become a link: ${String(err instanceof Error ? agentSafeError(err).message : err).replace(/\.$/, '')}.`]), false);
+      if (unlinkable === 'refuse') throw agentSafeError(new MessageLinkRefused([`[[msg:${token.digits}]] can't become a link: ${String(err instanceof Error ? agentSafeError(err).message : err).replace(/\.$/, '')}.`], err instanceof StreamPolicyError ? err : undefined), false);
+      if (err instanceof StreamPolicyError) {
+        outcomes.set(key, { digits: token.digits, outcome: null });
+        continue;
+      }
       if (!(err instanceof ZulipNoAnswer)) throw err;
       agentSafeError(err); // Best-effort as-typed fallback still retains the original diagnostic.
       outcomes.set(key, { digits: token.digits, outcome: null });

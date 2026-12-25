@@ -6,6 +6,11 @@ export type KeyAnswer = { key: ChannelKey } | { refusal: string } | { unknownNam
 
 const PREFIX = 'zulip:';
 
+export interface ChannelIdsPolicy {
+  allowed(streamId: number): boolean;
+  withdrawn(streamId: number): boolean;
+}
+
 export class ChannelIds {
   private heldByKey = new Map<ChannelKey, string>();
   private keyByHeld = new Map<string, ChannelKey>();
@@ -15,6 +20,7 @@ export class ChannelIds {
   constructor(
     readonly directory: StreamDirectory,
     private readonly refreshStreams?: (why: string) => Promise<void>,
+    private readonly policy?: ChannelIdsPolicy,
   ) {}
 
   channelIdOf(key: ChannelKey): string | null {
@@ -31,8 +37,13 @@ export class ChannelIds {
   freshIdOf(key: ChannelKey): string | null {
     const parsed = parseKey(key);
     if (parsed.kind === 'dm') return dmChannelIdFor(parsed.userIds);
-    const name = this.directory.nameOf(parsed.streamId);
+    const name = this.policy?.withdrawn(parsed.streamId) ? undefined : this.directory.nameOf(parsed.streamId);
     return name === undefined ? null : PREFIX + name;
+  }
+
+  renamed(name: string): { id: number; current: string } | undefined {
+    const former = this.directory.formerOf(name);
+    return former && this.policy && !this.policy.allowed(former.id) ? undefined : former;
   }
 
   heldIdOf(key: ChannelKey): string | undefined {
@@ -112,7 +123,7 @@ export class ChannelIds {
     const name = channelId.slice(PREFIX.length);
     const id = this.directory.idOf(name);
     if (id !== undefined) return { key: streamKey(id) };
-    const former = this.directory.formerOf(name);
+    const former = this.renamed(name);
     if (former) {
       return {
         refusal: `${channelId} is gone: Zulip stream #${name} was renamed #${former.current}, and its channel is ${PREFIX}${former.current}.`,

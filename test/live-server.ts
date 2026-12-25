@@ -10,6 +10,7 @@ import { ZulipEventLoop } from '../src/platforms/zulip-events.ts';
 import { ZulipAdapter } from '../src/platforms/zulip.ts';
 import { ZulipMcplServer } from '../src/server.ts';
 import { StreamDirectory } from '../src/stream-directory.ts';
+import { StreamReadGate } from '../src/stream-read-gate.ts';
 import { ZulipToolRuntime } from '../src/tool-runtime.ts';
 import { standInApi } from './zulip-stand-in.ts';
 
@@ -74,10 +75,12 @@ export async function liveServer(t: TestContext, { env = {}, open = true, polls 
   directory.list(STREAMS);
   const messageIds = new MessageIds('alpha', mode);
   const identity = { selfUserId: 1, sessionId: 'test' };
-  const adapter = new ZulipAdapter(api, identity, { directory, filters, messageIds, polls });
-  const tools = new ZulipToolRuntime({ api, ...identity, realm: 'https://alpha.example.invalid', authHeader: '' } as any, dir, { messageIds, polls });
+  const gate = env.ZULIP_STREAMS_MODE === 'subscribed' ? new StreamReadGate(filters, directory) : undefined;
+  gate?.subscriptions.adopt(STREAMS);
+  const adapter = new ZulipAdapter(api, identity, { directory, filters, messageIds, polls, gate });
+  const tools = new ZulipToolRuntime({ api, ...identity, realm: 'https://alpha.example.invalid', authHeader: '' } as any, dir, { messageIds, polls, gate });
   const server = new ZulipMcplServer(adapter, tools, {
-    serverInfo: { name: 'test', version: '1' }, directory, filters, messageIds, stateDir: null, batchWindowMs: 100_000,
+    serverInfo: { name: 'test', version: '1' }, directory, filters, messageIds, gate, stateDir: null, batchWindowMs: 100_000,
   });
   server.grant.apply({ effectiveCapabilities: ['tools', 'pushEvents', 'channels.*', 'contextHooks.beforeInference.inject.*'] } as any);
   const incoming: any[] = [];
@@ -102,6 +105,7 @@ export async function liveServer(t: TestContext, { env = {}, open = true, polls 
   Object.assign(server, { conn, mcplActive: true, lanes: (server as any).makeLanes() });
   await server.channelManager.registerChannels();
   if (open) for (const s of STREAMS) server.channelManager.markOpen(`zulip:${s.name}`);
+  if (gate) (server as any).shownIds = (server as any).allowedIds();
   (server as any).startEvents();
   const lanes = (server as any).lanes;
   const releases: (() => void)[] = [];
@@ -110,14 +114,18 @@ export async function liveServer(t: TestContext, { env = {}, open = true, polls 
     await server.shutdown();
     filters.stop();
   });
+  const subscription = (op: 'add' | 'remove', ids: number[]) => loop.options.membership.onEvent(
+    { op, subscriptions: STREAMS.filter((s) => ids.includes(s.stream_id)) });
   const message = (raw: any, flags: string[] = []) => hooks[1](null, raw, flags);
   message(rawPoll());
   await lanes.quiet();
   return {
-    server, adapter, tools, filters, directory, api, calls, incoming, pushed, changed, lanes, message,
+    server, adapter, tools, filters, directory, gate: gate!, api, calls, incoming, pushed, changed, lanes, message,
     get loop() { return loop; },
     get hooks() { return hooks; },
     vote: (id?: number, value?: number, sender?: number) => hooks[5](pollVote(id, value, sender)),
+    subscribe: (...ids: number[]) => subscription('add', ids),
+    unsubscribe: (...ids: number[]) => subscription('remove', ids),
     setCurrent: (raw: any) => { current = raw; },
     setHistory: (raws: any[]) => { history = raws; },
     answerIncoming: (answer: () => Promise<any>) => { answerIncoming = answer; },

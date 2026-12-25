@@ -23,7 +23,10 @@ import type {
   RoutingHints,
   SentRecord,
 } from './adapter.js';
-import { ZulipEventLoop, type ZulipMessageChange } from './zulip-events.js';
+import { ZulipEventLoop, type QueueMembership, type ZulipMessageChange } from './zulip-events.js';
+import { StreamPolicyError } from '../refusals.js';
+import type { ReadStamp, StreamReadGate } from '../stream-read-gate.js';
+import { logDiagnostic, tellAgent } from '../agent-errors.js';
 import { cleanMarkdown } from '../content.js';
 import { applyPollUpdate, parsePollSubmessage, PollLookups, PollUsers, reconstructPoll, type WidgetSubmessage } from '../polls.js';
 import { DEFAULT_CONTEXT_POSITION, type ContextPosition } from '../feature-sets.js';
@@ -111,6 +114,7 @@ interface SeenMessage {
   mentioned: boolean;
   replyToSelf: boolean;
   quoteTargets: ReadonlySet<number>;
+  epoch?: number;
 }
 
 const LOCATE_TIMEOUT_MS = 15_000;
@@ -126,7 +130,7 @@ const QUOTE_GET_BURST = 30;
 const QUOTE_GET_REFILL_PER_MS = 30 / 60_000;
 
 export interface FilterView {
-  streamAllowed(streamName: string): boolean;
+  streamAllowed(streamName: string, streamId?: number): boolean;
   dmAllowed(sender: { id: number; email: string }): boolean;
 }
 
@@ -145,6 +149,7 @@ export interface ZulipAdapterOptions {
   formatTime?: (d: Date) => string;
   contextPosition?: ContextPosition;
   polls?: boolean;
+  gate?: StreamReadGate;
 }
 
 export const DEFAULT_BACKSCROLL = 500;
@@ -197,13 +202,17 @@ export class ZulipAdapter implements PlatformAdapter {
   private readonly pollLookups = new PollLookups();
   private readonly pollUsers = new PollUsers();
   private placed: Promise<void> = Promise.resolve();
+  private readonly gate: StreamReadGate | null;
+  private readonly api: ZulipApi;
 
   constructor(
-    private api: ZulipApi,
+    private readonly ungatedApi: ZulipApi,
     identity: ZulipIdentity,
     options: ZulipAdapterOptions = {},
   ) {
     this.messageIds = options.messageIds ?? LEGACY_IDS;
+    this.gate = options.gate ?? null;
+    this.api = this.gate?.api(ungatedApi) ?? ungatedApi;
     this.identity = identity;
     this.polls = options.polls === true;
     this.backscrollDefault = options.backscrollDefault ?? DEFAULT_BACKSCROLL;
@@ -216,6 +225,7 @@ export class ZulipAdapter implements PlatformAdapter {
     this.formatTime = options.formatTime ?? agentLineTimeFormatter();
     this.contextPosition = options.contextPosition ?? DEFAULT_CONTEXT_POSITION;
     this.directory = options.directory ?? new StreamDirectory();
+    if (this.gate) this.directory.onChange((change) => this.gate!.subscriptions.drop(change.removed.map(({ id }) => id)));
     if (this.backscrollLimits.size > 0) {
       void this.directory.whenFilled().then(() => this.logFormerBackscrollNames());
       this.directory.onChange((change) => {
@@ -241,7 +251,80 @@ export class ZulipAdapter implements PlatformAdapter {
 
   private streamAllowed(streamId: number): boolean {
     const name = this.directory.nameOf(streamId);
-    return name !== undefined && this.filters.streamAllowed(name);
+    return name !== undefined && this.filters.streamAllowed(name, streamId);
+  }
+
+  private epoch(): number | undefined {
+    return this.gate?.checkpoint();
+  }
+
+  private cached(messageId: number): SeenMessage | undefined {
+    const seen = this.seen.get(messageId);
+    const streamId = seen ? streamIdOfKey(seen.key) : null;
+    return this.gate && streamId !== null && !this.gate.fresh(streamId, seen!.epoch) ? undefined : seen;
+  }
+
+  private stampOf(key: ChannelKey, epoch = this.epoch()): ReadStamp | undefined {
+    const streamId = streamIdOfKey(key);
+    return this.gate ? this.gate.stampOf(streamId === null ? [] : [streamId], epoch) : undefined;
+  }
+
+  private async recorded<T extends { read?: ReadStamp }>(from: ReadStamp | undefined, read: () => Promise<T | null>): Promise<T | null> {
+    if (!this.gate) return read();
+    try {
+      const { value, read: stamp } = await this.gate.record(from ?? [], read);
+      return value && { ...value, read: stamp };
+    } catch (err) {
+      if (!(err instanceof StreamPolicyError)) throw err;
+      return null;
+    }
+  }
+
+  async refreshSubscriptions(): Promise<void> {
+    if (!this.gate) return;
+    const adopted = await this.gate.subscriptions.load(async () => {
+      const { subscriptions } = await this.ungatedApi.request<{ subscriptions?: unknown }>(
+        'GET', '/users/me/subscriptions', "reading the bot's subscriptions", {}, { timeoutMs: LOCATE_TIMEOUT_MS, needsSelfId: false },
+      );
+      this.directory.note(subscriptions);
+      return subscriptions;
+    });
+    if (!adopted) throw new Error("Zulip gave no usable list of the bot's subscriptions");
+  }
+
+  async subscriptionsChanged(): Promise<boolean> {
+    if (!this.gate) return true;
+    if (!this.eventLoop?.membershipInDoubt) {
+      try {
+        await this.refreshSubscriptions();
+        if (!this.eventLoop?.membershipInDoubt) return true;
+      } catch (err) {
+        logDiagnostic(err, "[zulip-mcp] reading the bot's subscriptions after a change failed; stream reads are refused until they are read:");
+      }
+    }
+    this.gate.subscriptions.invalidate();
+    this.eventLoop?.loseMembership();
+    return false;
+  }
+
+  private membership(gate: StreamReadGate): QueueMembership {
+    return {
+      beforeRegister: () => gate.subscriptions.invalidate(),
+      lost: () => gate.subscriptions.invalidate(),
+      registered: async (subscriptions) => {
+        this.directory.note(subscriptions);
+        if (!gate.subscriptions.adopt(subscriptions)) await this.refreshSubscriptions();
+      },
+      onEvent: (event) => {
+        if (event.op === 'add') this.directory.note(event.subscriptions);
+        gate.subscriptions.apply(event, this.identity.selfUserId);
+      },
+    };
+  }
+
+  purgeWithdrawn(gone: (key: ChannelKey) => boolean): void {
+    for (const [id, seen] of this.seen) if (gone(seen.key)) this.seen.delete(id);
+    this.failedQuoteLookups.clear();
   }
 
   get selfUserId(): number | null {
@@ -251,7 +334,7 @@ export class ZulipAdapter implements PlatformAdapter {
   async discoverChannels(): Promise<ChannelDescriptor[]> {
     const channels: ChannelDescriptor[] = [];
     try {
-      const result = await this.api.request<{ streams?: ZulipStream[] }>('GET', '/streams', 'listing streams', {
+      const result = await this.ungatedApi.request<{ streams?: ZulipStream[] }>('GET', '/streams', 'listing streams', {
         include_public: true,
         include_subscribed: true,
       });
@@ -329,7 +412,7 @@ export class ZulipAdapter implements PlatformAdapter {
     return [...this.knownDms.values()];
   }
 
-  private remember(key: ChannelKey, m: ZulipMessage): void {
+  private remember(key: ChannelKey, m: ZulipMessage, epoch = this.epoch()): void {
     this.failedQuoteLookups.delete(m.id);
     this.movedAway.delete(m.id);
     if (!this.seen.has(m.id) && this.seen.size >= ZulipAdapter.SEEN_CAP) {
@@ -347,6 +430,7 @@ export class ZulipAdapter implements PlatformAdapter {
       mentioned: m.mentioned,
       replyToSelf: m.replyToSelf,
       quoteTargets: quotedMessageIds(m.rawContent),
+      ...(epoch !== undefined ? { epoch } : {}),
     });
   }
 
@@ -366,8 +450,9 @@ export class ZulipAdapter implements PlatformAdapter {
   }
 
   private async locate(messageId: number, purpose = 'a reaction', timeoutMs = LOCATE_TIMEOUT_MS, quoteLookup = false): Promise<SeenMessage | null> {
-    const cached = this.seen.get(messageId);
+    const cached = this.cached(messageId);
     if (cached) return cached;
+    const epoch = this.epoch();
     try {
       const result = await this.api.requestAnswer<{ message?: ZulipRawMessage }>(
         'GET', `/messages/${messageId}`, { apply_markdown: false }, { timeoutMs },
@@ -387,11 +472,11 @@ export class ZulipAdapter implements PlatformAdapter {
         if (quoteLookup) throw new Error(`the stream of message ${messageId} is not in the stream list yet`);
         return null;
       }
-      this.remember(key, m);
-      return this.seen.get(messageId) ?? null;
+      this.remember(key, m, epoch);
+      return this.cached(messageId) ?? null;
     } catch (err) {
       console.error(`[zulip-mcp] could not resolve message ${messageId} for ${purpose}:`, (err as Error).message);
-      if (quoteLookup) throw err;
+      if (quoteLookup && !(err instanceof StreamPolicyError)) throw err;
       return null;
     }
   }
@@ -399,7 +484,8 @@ export class ZulipAdapter implements PlatformAdapter {
   private async resolveQuoteTarget(id: number, remainingMs: number): Promise<QuoteLookup> {
     if (!ZulipAdapter.takeQuoteToken()) return 'budget-skipped';
     try {
-      const quoted = await this.locate(id, 'a quote reply', remainingMs, true);
+      const look = () => this.locate(id, 'a quote reply', remainingMs, true);
+      const quoted = this.gate ? (await this.gate.record([], look)).value : await look();
       if (!quoted) this.rememberFailedQuoteLookup(id);
       return quoted;
     } catch {
@@ -410,7 +496,7 @@ export class ZulipAdapter implements PlatformAdapter {
   private async classifyQuoteReply(
     m: Pick<ZulipMessage, 'mentioned' | 'isDm' | 'authorId' | 'authorEmail' | 'rawContent'>,
     resolve = async (id: number, remainingMs: number): Promise<QuoteLookup> => {
-      const known = this.seen.get(id);
+      const known = this.cached(id);
       if (known) return known;
       if (this.quoteLookupFailed(id)) return null;
       if (remainingMs <= 0) return 'budget-skipped';
@@ -458,11 +544,11 @@ export class ZulipAdapter implements PlatformAdapter {
 
   private changeKeyNow(change: ZulipMessageChange): ChannelKey | null {
     if (change.kind === 'edit') {
-      const cached = this.seen.get(change.messageId);
+      const cached = this.cached(change.messageId);
       if (cached) return cached.key;
     } else {
       for (const id of change.messageIds) {
-        const cached = this.seen.get(id);
+        const cached = this.cached(id);
         if (cached) return cached.key;
       }
     }
@@ -501,15 +587,15 @@ export class ZulipAdapter implements PlatformAdapter {
    * cache, or else by the stream the event names alone; a deleted DM the
    * cache never saw can't be placed.
    */
-  private async onZulipChange(change: ZulipMessageChange, located?: SeenMessage, only?: readonly number[]): Promise<MessageChangeEvent | null> {
+  private async onZulipChange(change: ZulipMessageChange, located?: SeenMessage, only?: readonly number[], epoch?: number): Promise<MessageChangeEvent | null> {
     const self = this.identity.selfUserId;
     if (change.kind === 'edit') {
       // A GET reads the message as it is now: after a cross-stream move, the
       // stream it went to, while the event names the one it came from.
-      const known = located ? null : this.seen.get(change.messageId) ?? null;
+      const known = located ? null : this.cached(change.messageId) ?? null;
       const first = located ?? known ?? await this.locate(change.messageId, 'an edit');
-      const id = first ? change.messageId : change.messageIds.find((m) => this.seen.has(m)) ?? change.messageId;
-      const cached = first ? known : this.seen.get(id) ?? null;
+      const id = first ? change.messageId : change.messageIds.find((m) => this.cached(m)) ?? change.messageId;
+      const cached = first ? known : this.cached(id) ?? null;
       const where = first ?? cached;
       if (!where) return null;
       const crossStream = change.newStreamId !== null && !where.isDm;
@@ -544,7 +630,7 @@ export class ZulipAdapter implements PlatformAdapter {
       if (change.topic !== null || movedToKey !== null) {
         for (const other of change.messageIds) {
           if (other === id) continue;
-          const co = this.seen.get(other);
+          const co = this.cached(other);
           if (co) this.seen.set(other, { ...co, topic, ...(movedToKey !== null ? { key: movedToKey } : {}) });
         }
       }
@@ -555,6 +641,7 @@ export class ZulipAdapter implements PlatformAdapter {
       } else if (movedToKey !== null) {
         for (const moved of change.messageIds) this.movedAway.delete(moved);
       }
+      this.gate?.assertStamp([fromKey, where.key, movedToKey].flatMap((k) => (k === null ? [] : this.stampOf(k, epoch)!)));
       return {
         kind: content !== null ? 'edit' : 'move',
         key: fromKey,
@@ -588,8 +675,9 @@ export class ZulipAdapter implements PlatformAdapter {
     // an actor: drop what this adapter deleted itself.
     const ids = change.messageIds.filter((id) => (only === undefined || only.includes(id)) && !this.wasSelfDeleted(id));
     if (ids.length === 0) return null;
-    const placedId = ids.find((id) => this.seen.has(id)) ?? ids[0];
-    const cached = this.seen.get(placedId) ?? null;
+    const left = located !== undefined && ids.includes(change.messageIds[0]);
+    const placedId = left ? change.messageIds[0] : ids.find((id) => this.cached(id)) ?? ids[0];
+    const cached = left ? located : this.cached(placedId) ?? null;
     const now = Date.now();
     const vanished = ids.some((id) => {
       const at = this.movedAway.get(id);
@@ -662,6 +750,22 @@ export class ZulipAdapter implements PlatformAdapter {
 
   async publish(
     target: ChannelKey | { streamName: string },
+    descriptor: ChannelDescriptor | undefined,
+    content: ContentBlock[],
+    hints?: RoutingHints,
+  ): Promise<PublishResult> {
+    const gate = this.gate;
+    if (!gate) return this.post(target, descriptor, content, hints);
+    return gate.run(() => {
+      const streamId = typeof target === 'string' ? streamIdOfKey(target) : gate.named(target.streamName);
+      if (streamId !== null) gate.assert(streamId);
+      gate.assertKept(hints?.read);
+      return this.post(streamId === null ? target : streamKey(streamId), descriptor, content, hints);
+    });
+  }
+
+  private async post(
+    target: ChannelKey | { streamName: string },
     _descriptor: ChannelDescriptor | undefined,
     content: ContentBlock[],
     hints?: RoutingHints,
@@ -712,12 +816,14 @@ export class ZulipAdapter implements PlatformAdapter {
       return { delivered: true, messageId: messageIds[messageIds.length - 1], messageIds };
     } catch (err) {
       if (err instanceof NothingToSend) return { delivered: false };
-      if (err instanceof SendRefused) throw namePosted(new ZulipRefused(what, err.answer), posted, this.messageIds);
+      if (err instanceof SendRefused) throw namePosted(tellAgent(new ZulipRefused(what, err.answer), { after: err.receipt }), posted, this.messageIds);
       throw err instanceof Error ? namePosted(err, posted, this.messageIds) : err;
     }
   }
 
-  async acknowledge(_key: ChannelKey | null, messageId: string, value?: string): Promise<string> {
+  async acknowledge(key: ChannelKey | null, messageId: string, value?: string): Promise<string> {
+    const streamId = key === null ? null : streamIdOfKey(key);
+    if (this.gate && (key === null || streamId !== null)) this.gate.assert(streamId);
     const name = (value ?? '').trim().replace(/^:|:$/g, '') || 'eyes';
     await this.api.request('POST', `/messages/${Number(messageId)}/reactions`, `acknowledging message ${this.messageIds.format(messageId)}`, { emoji_name: name, reaction_type: 'unicode_emoji' });
     return `:${name}:`;
@@ -754,7 +860,7 @@ export class ZulipAdapter implements PlatformAdapter {
 
   whereSeen(messageId: string): { key: ChannelKey; topic: string } | null {
     const id = Number(messageId);
-    const seen = this.seen.get(id);
+    const seen = this.cached(id);
     if (!seen || seen.isDm || this.movedAway.has(id)) return null;
     return { key: seen.key, topic: seen.topic };
   }
@@ -784,7 +890,7 @@ export class ZulipAdapter implements PlatformAdapter {
 
   private async readStreamList(why: string): Promise<boolean> {
     try {
-      const result = await this.api.request<{ streams?: unknown[] }>(
+      const result = await this.ungatedApi.request<{ streams?: unknown[] }>(
         'GET', '/streams', 'refreshing the stream list', { include_public: true, include_subscribed: true }, { timeoutMs: LOCATE_TIMEOUT_MS },
       );
       if (!Array.isArray(result.streams)) throw new Error('the answer carried no stream list');
@@ -808,6 +914,7 @@ export class ZulipAdapter implements PlatformAdapter {
   ): Promise<void> {
     const send = (params: Record<string, unknown>) => this.api.requestAnswer('POST', '/typing', params);
     const parsed = parseKey(key);
+    if (this.gate && parsed.kind === 'stream' && !this.gate.allowed(parsed.streamId)) return;
     try {
       let result: Awaited<ReturnType<typeof send>>;
       if (parsed.kind === 'dm') {
@@ -861,7 +968,14 @@ export class ZulipAdapter implements PlatformAdapter {
   }
 
   async fetchHistory(key: ChannelKey, query: ChannelHistoryQuery): Promise<ChannelHistoryPage> {
+    if (!this.gate) return this.readHistory(key, query);
+    const epoch = this.gate.checkpoint();
+    return this.gate.run(() => this.readHistory(key, query, epoch));
+  }
+
+  private async readHistory(key: ChannelKey, query: ChannelHistoryQuery, epoch?: number): Promise<ChannelHistoryPage> {
     const parsed = parseKey(key);
+    if (this.gate && parsed.kind === 'stream') this.gate.assert(parsed.streamId);
     if (parsed.kind === 'stream' && !this.streamAllowed(parsed.streamId)) {
       return { messages: [], scannedThrough: null, reachedNewest: true };
     }
@@ -877,7 +991,7 @@ export class ZulipAdapter implements PlatformAdapter {
     let pageRemainingMs = QUOTE_TIMEOUT_MS;
     const unverifiedMessageIds: string[] = [];
     const resolve = async (id: number, remainingMs: number): Promise<QuoteLookup> => {
-      const known = pageById.get(id) ?? this.seen.get(id);
+      const known = pageById.get(id) ?? this.cached(id);
       if (known) return known;
       if (this.quoteLookupFailed(id)) return null;
       remainingMs = Math.min(remainingMs, pageRemainingMs, query.quoteLookupBudget?.remainingMs ?? Infinity);
@@ -895,15 +1009,17 @@ export class ZulipAdapter implements PlatformAdapter {
     for (const m of page.messages) {
       if (!this.allowed(m)) continue;
       const verdict = await this.classifyQuoteReply(m, resolve, Infinity);
-      m.replyToSelf = this.replyToSelfForVerdict(verdict, quotedMessageIds(m.rawContent), this.seen.get(m.id));
+      m.replyToSelf = this.replyToSelfForVerdict(verdict, quotedMessageIds(m.rawContent), this.cached(m.id));
       if (verdict === 'budget-skipped') unverifiedMessageIds.push(String(m.id));
     }
-    for (const m of page.messages) this.remember(key, m);
+    for (const m of page.messages) this.remember(key, m, epoch);
+    const read = this.gate?.stamp();
     const messages = page.messages
       .filter((m) => this.identity.selfUserId === null || m.authorId !== this.identity.selfUserId)
       .filter((m) => this.allowed(m))
-      .map((m) => toIncoming(key, m, this.identity, { backscroll: true }));
+      .map((m) => ({ ...toIncoming(key, m, this.identity, { backscroll: true }), ...(read ? { read } : {}) }));
     return {
+      ...(read ? { read } : {}),
       messages,
       scannedThrough: page.messages.length > 0 ? page.messages[page.messages.length - 1].id : null,
       reachedNewest: page.foundNewest,
@@ -922,6 +1038,7 @@ export class ZulipAdapter implements PlatformAdapter {
     const streamId = streamIdOfKey(key);
     if (streamId === null) return;
     // Zulip's subscribe call takes names only.
+    if (this.gate) return this.gate.assert(streamId);
     const streamName = this.directory.nameOf(streamId);
     if (streamName === undefined) throw new Error(`stream ${streamId} is not in the stream list`);
     const result = await this.api.request<{ unauthorized?: unknown; subscribed?: Record<string, unknown> }>(
@@ -942,20 +1059,24 @@ export class ZulipAdapter implements PlatformAdapter {
     onMessageChange?: OnMessageChange,
     onPollVote?: OnPollVote,
   ): void {
-    const loop = this.eventLoop = new ZulipEventLoop({ directory: this.directory, messageIds: this.messageIds });
+    const loop = this.eventLoop = new ZulipEventLoop({ directory: this.directory, messageIds: this.messageIds, ...(this.gate ? { membership: this.membership(this.gate) } : {}) });
     const current = () => this.eventLoop === loop;
     const changeHandler = onMessageChange
-      ? (change: ZulipMessageChange) => {
+      ? (event: ZulipMessageChange) => {
+          const epoch = this.epoch();
+          const seenFromHere = this.asSeenFromHere(event);
+          if (seenFromHere === null) return;
+          const { change, left } = seenFromHere;
           const byBot = change.kind === 'edit' && this.identity.selfUserId !== null && change.actorId === this.identity.selfUserId;
           if (byBot && change.topic === null && change.newStreamId === null) return;
           const kind = change.kind === 'delete' ? 'delete' : change.topic !== null || change.newStreamId !== null ? 'move' : 'edit';
           const enter = (key: ChannelKey, located?: SeenMessage) => {
-            const entry: ChangeEntry = { key, messageIds: change.messageIds, kind, ready: (only) => this.onZulipChange(change, located, only) };
+            const entry: ChangeEntry = { key, messageIds: change.messageIds, kind, ready: (only) => this.recorded(this.stampOf(key, epoch), () => this.onZulipChange(change, located, only, epoch)) };
             this.changeOf.set(entry, change);
             onMessageChange(entry);
           };
           const key = this.changeKeyNow(change);
-          if (key !== null && (change.streamId !== null || this.placing === 0)) return enter(key);
+          if (key !== null && (change.streamId !== null || this.placing === 0)) return enter(key, left);
           this.inOrder(current, async () => {
             const cachedKey = this.changeKeyNow(change);
             const located = cachedKey === null && change.kind === 'edit' ? await this.locate(change.messageId, 'an edit') : null;
@@ -967,7 +1088,9 @@ export class ZulipAdapter implements PlatformAdapter {
     const reactionHandler = onReaction
       ? (ev: import('./zulip-events.js').ZulipReactionEvent) => {
           if (this.identity.selfUserId !== null && ev.user_id === this.identity.selfUserId) return;
+          const epoch = this.epoch();
           const at = (where: SeenMessage, timestamp: Date): ReactionEvent => ({
+            ...(this.gate ? { read: this.stampOf(where.key, epoch) } : {}),
             action: ev.op,
             key: where.key,
             messageId: String(ev.message_id),
@@ -983,9 +1106,9 @@ export class ZulipAdapter implements PlatformAdapter {
           const emit = (where: SeenMessage | null) => {
             if (!where || !current() || (where.isDm && where.authorId !== this.identity.selfUserId && !this.changeAllowed(where))) return;
             const arrived = at(where, new Date());
-            onReaction({ ...arrived, placed: () => at(this.seen.get(ev.message_id) ?? where, arrived.timestamp) });
+            onReaction({ ...arrived, placed: () => at(this.cached(ev.message_id) ?? where, arrived.timestamp) });
           };
-          const cached = this.seen.get(ev.message_id);
+          const cached = this.cached(ev.message_id);
           if (cached && this.placing === 0) return emit(cached);
           this.inOrder(current, async () => emit(await this.locate(ev.message_id)));
         }
@@ -994,24 +1117,48 @@ export class ZulipAdapter implements PlatformAdapter {
       ? (s: WidgetSubmessage) => {
           if (!Number.isSafeInteger(s.message_id) || !Number.isSafeInteger(s.id) || parsePollSubmessage(s)?.type !== 'vote') return;
           if (this.identity.selfUserId !== null && s.sender_id === this.identity.selfUserId) return;
-          onPollVote({ key: this.seen.get(s.message_id!)?.key ?? null, ready: () => this.onPollVote(s) });
+          const key = this.seen.get(s.message_id!)?.key ?? null;
+          const epoch = this.epoch();
+          onPollVote({ key, ready: () => this.recorded(key === null ? [] : this.stampOf(key, epoch), () => this.onPollVote(s, epoch)) });
         }
       : undefined;
-    loop.start(this.api, (_streamName, msg, flags) => {
+    loop.start(this.ungatedApi, (_streamName, msg, flags) => {
+      const epoch = this.epoch();
       const raw = { ...(msg as ZulipRawMessage), flags };
       const m = normalizeMessage(raw);
       const key = this.keyNow(m, raw);
-      if (key !== null && (m.isDm || m.streamId !== null || this.placing === 0)) return this.handOn(raw, m, key, onMessage);
+      if (key !== null && (m.isDm || m.streamId !== null || this.placing === 0)) return this.handOn(raw, m, key, onMessage, epoch);
       this.inOrder(current, async () => {
         const placed = await this.keyFor(m, raw);
-        if (placed !== null && current()) this.handOn(raw, m, placed, onMessage);
+        if (placed !== null && current()) this.handOn(raw, m, placed, onMessage, epoch);
       });
     }, onSystemEvent, reactionHandler, changeHandler, submessageHandler).catch(error => {
       console.error('Zulip event loop failed:', error);
     });
   }
 
-  private async onPollVote(s: WidgetSubmessage): Promise<PollVoteEvent | null> {
+  private asSeenFromHere(change: ZulipMessageChange): { change: ZulipMessageChange; left?: SeenMessage } | null {
+    if (!this.gate || !this.gate.known) return { change };
+    const elsewhere = (streamId: number | null) => streamId !== null && !this.gate!.allowed(streamId);
+    if (elsewhere(change.streamId)) {
+      for (const id of change.messageIds) this.seen.delete(id);
+      return null;
+    }
+    if (change.kind !== 'edit' || !elsewhere(change.newStreamId)) return { change };
+    const now = Date.now();
+    const first = change.messageIds.find((id) => this.cached(id)) ?? change.messageIds[0];
+    const left = this.cached(first);
+    for (const id of change.messageIds) {
+      this.seen.delete(id);
+      this.movedAway.set(id, now);
+    }
+    return {
+      change: { kind: 'delete', messageIds: [first, ...change.messageIds.filter((id) => id !== first)], messageType: 'stream', streamId: change.streamId, topic: change.origTopic },
+      left,
+    };
+  }
+
+  private async onPollVote(s: WidgetSubmessage, epoch?: number): Promise<PollVoteEvent | null> {
     const update = parsePollSubmessage(s);
     if (update?.type !== 'vote') return null;
     const pollId = s.message_id!;
@@ -1032,6 +1179,7 @@ export class ZulipAdapter implements PlatformAdapter {
     const party = m.recipients.find((r) => r.id === update.voterId);
     const voterEmail = user?.email || party?.email || '';
     if (m.isDm && !this.filters.dmAllowed({ id: update.voterId, email: voterEmail })) return null;
+    if (this.gate && !m.isDm) this.gate.assert(streamIdOfKey(key), epoch);
     const newChannel = m.isDm ? this.describeDm(m) : this.streamDescriptor(streamIdOfKey(key)!);
     return {
       key,
@@ -1052,8 +1200,8 @@ export class ZulipAdapter implements PlatformAdapter {
     };
   }
 
-  private handOn(raw: ZulipRawMessage, m: ZulipMessage, key: ChannelKey, onMessage: OnIncomingMessage): void {
-    this.remember(key, m);
+  private handOn(raw: ZulipRawMessage, m: ZulipMessage, key: ChannelKey, onMessage: OnIncomingMessage, epoch?: number): void {
+    this.remember(key, m, epoch);
     if (this.identity.selfUserId !== null && m.authorId === this.identity.selfUserId) return;
     if (m.isDm) {
       if (!this.filters.dmAllowed({ id: m.authorId, email: m.authorEmail })) {
@@ -1074,9 +1222,13 @@ export class ZulipAdapter implements PlatformAdapter {
     onMessage({
       key,
       messageId: String(m.id),
+      ...(epoch !== undefined ? { epoch } : {}),
       ready: async (changes) => {
         const now = this.applyChanges(raw, m, changes);
-        return now === null ? null : this.readyStreamMessage(now, key);
+        if (now === null) return null;
+        if (!this.gate) return this.readyStreamMessage(now, key);
+        const { value, read } = await this.gate.record(this.stampOf(key, epoch)!, () => this.readyStreamMessage(now, key));
+        return value && { ...value, message: { ...value.message, read } };
       },
     });
   }
@@ -1104,7 +1256,7 @@ export class ZulipAdapter implements PlatformAdapter {
       attachments: fresh.attachments,
       editedAt: fresh.editedAt,
     };
-    const cached = this.seen.get(m.id);
+    const cached = this.cached(m.id);
     if (cached) this.seen.set(m.id, { ...cached, snippet: snippetOf(now.cleanContent), mentioned: now.mentioned, quoteTargets: quotedMessageIds(now.rawContent) });
     return now;
   }
@@ -1117,7 +1269,7 @@ export class ZulipAdapter implements PlatformAdapter {
     }
     if (!this.streamAllowed(streamId)) return null;
     m.replyToSelf = await this.classifyQuoteReply(m) === 'reply';
-    const cached = this.seen.get(m.id);
+    const cached = this.cached(m.id);
     if (cached) cached.replyToSelf = m.replyToSelf;
     // A stream the bot joined after startup is unknown to the host, so every
     // message whose stream the directory holds carries its descriptor (#20).

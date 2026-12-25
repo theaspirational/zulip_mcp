@@ -125,6 +125,15 @@ export class StreamDirectory {
     return this.queueRegistered ? this.addMissing(list) : this.replace(list);
   }
 
+  note(list: unknown): DirectoryChange {
+    if (this.queueRegistered) return this.addMissing(list);
+    const change = emptyChange();
+    for (const entry of entries(list)) if (this.admissible(entry.name)) this.setName(entry.stream_id, entry.name, change);
+    this.dropShadowedFormerNames();
+    this.emit(change);
+    return change;
+  }
+
   private replace(list: unknown): DirectoryChange {
     const wanted = new Map<number, string>();
     for (const entry of entries(list)) if (this.admissible(entry.name)) wanted.set(entry.stream_id, entry.name);

@@ -612,6 +612,14 @@ export const pollToolDefinitions: ToolDefinition[] = [{
   },
 }];
 
-export function toolDefinitionsFor(options: { polls?: boolean } = {}): ToolDefinition[] {
-  return options.polls ? [...toolDefinitions, ...pollToolDefinitions] : toolDefinitions;
+const attachmentSource = { type: 'number', description: 'Source message ID; required for subscribed-mode attachment provenance.' };
+
+export function toolDefinitionsFor(options: { polls?: boolean; subscribed?: boolean } = {}): ToolDefinition[] {
+  const definitions = options.polls ? [...toolDefinitions, ...pollToolDefinitions] : toolDefinitions;
+  if (!options.subscribed) return definitions;
+  return definitions.map((tool) => {
+    if (tool.name !== 'fetch_attachment') return tool;
+    const properties = { ...(tool.inputSchema.properties as Record<string, unknown>), message_id: { ...attachmentSource } };
+    return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+  });
 }

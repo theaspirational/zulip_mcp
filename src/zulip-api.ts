@@ -57,7 +57,7 @@ export class ZulipNoAnswer extends Error {
   }
 }
 
-const WRITE_MAY_HAVE_BEEN_APPLIED = 'Zulip answered with a server error, so the request may have been applied: check before sending it again.';
+export const WRITE_MAY_HAVE_BEEN_APPLIED = 'Zulip answered with a server error, so the request may have been applied: check before sending it again.';
 
 export function isRefusal(answer: unknown): answer is ZulipRefusal {
   return typeof answer === 'object' && answer !== null && (answer as { result?: unknown }).result === 'error';
@@ -80,12 +80,43 @@ export function refusalText(answer: ZulipRefusal): string {
 export class ZulipRefused extends Error {
   readonly code: string | undefined;
   readonly retryAfterSeconds: number | undefined;
+  readonly status: number | undefined;
 
   constructor(what: string, answer: ZulipRefusal, readonly mayHaveBeenApplied = false) {
     super(`Zulip refused ${what}: ${answer.msg ?? answer.code ?? 'unknown error'}`);
     this.code = typeof answer.code === 'string' ? answer.code : undefined;
     this.retryAfterSeconds = retryAfterOf(answer);
+    this.status = refusalFacts(answer).status;
   }
+}
+
+export function withRefusalText(answer: ZulipRefusal, msg: string): ZulipRefusal {
+  const told = { ...answer, msg };
+  const facts = refusalMetadata.get(answer);
+  if (facts) refusalMetadata.set(told, facts);
+  return told;
+}
+
+export function withoutRefusalText(answer: ZulipRefusal): ZulipRefusal {
+  const { status, retryAfterSeconds } = refusalFacts(answer);
+  const code = safeRefusalCode(answer.code);
+  const applied = answer.msg?.endsWith(WRITE_MAY_HAVE_BEEN_APPLIED) ? `. ${WRITE_MAY_HAVE_BEEN_APPLIED}` : '';
+  const safe: ZulipRefusal = { result: 'error', msg: refusalLabel(code, status) + applied, ...(code !== undefined ? { code } : {}) };
+  refusalMetadata.set(safe, { status, retryAfterSeconds });
+  return safe;
+}
+
+const SAFE_CODES = new Set(['BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'RATE_LIMIT_HIT', 'INTERNAL_SERVER_ERROR',
+  'REQUEST_VARIABLE_MISSING', 'REQUEST_VARIABLE_INVALID', 'INVALID_API_KEY', 'INVALID_MESSAGE_ID',
+  'STREAM_DOES_NOT_EXIST', 'BAD_EVENT_QUEUE_ID', 'REQUEST_TIMEOUT', 'UNSUPPORTED_OPERATION',
+  'USER_NOT_AUTHORIZED', 'MESSAGE_NOT_FOUND', 'INSUFFICIENT_PERMISSION']);
+
+export function safeRefusalCode(code: unknown): string | undefined {
+  return typeof code === 'string' && SAFE_CODES.has(code) ? code : undefined;
+}
+
+export function refusalLabel(code: unknown, status: number | undefined): string {
+  return `Zulip error (${safeRefusalCode(code) ?? 'UNKNOWN'}${status !== undefined && status >= 100 && status <= 599 ? `; HTTP ${status}` : ''})`;
 }
 
 function retryAfterOf(answer: ZulipRefusal): number | undefined {
@@ -103,7 +134,7 @@ export function zulipApi(transport: Transport): ZulipApi {
     if (isRefusal(body)) refusalMetadata.set(body, { status, retryAfterSeconds });
     if (method !== 'GET' && status >= 500 && isRefusal(body)) {
       const text = body.msg || body.code || 'unknown error';
-      return { body: { ...body, msg: `${text}${/[.!?]$/.test(text) ? '' : '.'} ${WRITE_MAY_HAVE_BEEN_APPLIED}` }, serverError: true };
+      return { body: withRefusalText(body, `${text}${/[.!?]$/.test(text) ? '' : '.'} ${WRITE_MAY_HAVE_BEEN_APPLIED}`), serverError: true };
     }
     return { body, serverError: false };
   };

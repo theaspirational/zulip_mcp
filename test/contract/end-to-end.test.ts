@@ -97,6 +97,28 @@ async function registered(host: McplConnection, channelId: string): Promise<void
   }, `${channelId} to be registered`);
 }
 
+const NOT_GIVEN = /subscribed-stream policy/;
+
+async function readsHistory(host: McplConnection, stream: string, content: string): Promise<void> {
+  const read = await callTool(host, 'fetch_history', { channel: stream });
+  assert.equal(read.refused, false, read.text);
+  assert.ok(read.text.includes(content), read.text);
+}
+
+async function historyRefused(host: McplConnection, stream: string, content: string): Promise<void> {
+  const read = await callTool(host, 'fetch_history', { channel: stream });
+  assert.equal(read.refused, true, read.text);
+  assert.match(read.text, NOT_GIVEN);
+  assert.equal(read.text.includes(content), false);
+}
+
+async function unregistered(host: McplConnection, channelId: string): Promise<void> {
+  await until(async () => {
+    const listed = (await host.sendRequest(method.CHANNELS_LIST)) as { channels: ChannelDescriptor[] };
+    return listed.channels.some((c) => c.id === channelId) ? undefined : true;
+  }, `${channelId} to be gone`);
+}
+
 async function callTool(host: McplConnection, name: string, args: Record<string, unknown>): Promise<{ refused: boolean; text: string }> {
   const result = (await host.sendRequest('tools/call', { name, arguments: args })) as { isError?: boolean; content: { text: string }[] };
   return { refused: result.isError === true, text: result.content.map((c) => c.text).join('\n') };
@@ -326,6 +348,91 @@ test('end to end: a poll sent with send_poll takes a second user\'s vote, which 
     await until(() => votes().find((o) => o.action === 'unvote'), 'the second user\'s withdrawn vote pushed to the host');
     assert.deepEqual(votes().map((o) => [o.voterId, o.action]), [[userId, 'vote'], [userId, 'unvote']], 'nothing for the bot\'s own vote');
     assert.deepEqual(await votedBy(pollId), [['canned,0', 'Yes', []], ['canned,1', 'Not yet', [botId]]]);
+  } finally {
+    await stop();
+  }
+});
+
+test('end to end: in subscribed mode the host hears and reads the stream the bot is subscribed to, and nothing of a public one it isn\'t, not even a mention', async () => {
+  const given = await newStream(env, 'e2e-given');
+  const other = uniqueName('e2e-not-given');
+  await user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: other }], principals: [await user.myId()] });
+  const botName = (await bot.ok('GET', 'users/me')).full_name as string;
+  const { host, incoming, pushed, stop } = await serve({ ZULIP_STREAMS_MODE: 'subscribed' });
+  try {
+    await registered(host, `zulip:${given}`);
+    const hidden = await user.ok('POST', 'messages', { type: 'stream', to: other, topic: 'secret topic', content: `@**${botName}** secret text` });
+    const shown = await user.ok('POST', 'messages', { type: 'stream', to: given, topic: 'here', content: `@**${botName}** open text` });
+    await until(() => pushed.find((p) => p.origin.messageId === String(shown.id)), `the mention ${shown.id} pushed to the host`);
+    await readsHistory(host, given, 'open text');
+
+    assert.ok((await bot.message(hidden.id)).content.includes('secret text'), 'Zulip itself lets the bot read the message');
+    await historyRefused(host, other, 'secret text');
+    const around = await callTool(host, 'fetch_around', { message_id: hidden.id });
+    assert.equal(around.refused, true, around.text);
+    assert.match(around.text, NOT_GIVEN);
+    const listed = await callTool(host, 'list_streams', { verbose: true });
+    const channels = await host.sendRequest(method.CHANNELS_LIST);
+    assert.ok(listed.text.includes(given) && JSON.stringify(channels).includes(given));
+    assert.doesNotMatch(JSON.stringify([around, listed, channels, incoming, pushed]), new RegExp(`${other}|secret`));
+  } finally {
+    await stop();
+  }
+});
+
+for (const closed of [false, true]) {
+  test(`end to end: in subscribed mode a ${closed ? 'private' : 'public'} stream the bot is added to while running opens to the host, closes when the bot is removed, and opens again without what was said between`, async () => {
+    const [botId, userId] = [await bot.myId(), await user.myId()];
+    const stream = uniqueName('e2e-given-later');
+    const channelId = `zulip:${stream}`;
+    const subscribe = (principals: number[]) => user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: stream }], principals, invite_only: closed });
+    const botName = (await bot.ok('GET', 'users/me')).full_name as string;
+    const say = async (content: string) => (await user.ok('POST', 'messages', { type: 'stream', to: stream, topic: 'here', content: `@**${botName}** ${content}` })).id as number;
+    const { host, pushed, stop } = await serve({ ZULIP_STREAMS_MODE: 'subscribed' });
+    const reached = (id: number) => until(() => pushed.find((p) => p.origin.messageId === String(id)), `the mention ${id} pushed to the host`);
+    try {
+      await subscribe([userId]);
+      await say('before it was given');
+      await historyRefused(host, stream, 'before it was given');
+
+      await subscribe([botId]);
+      await registered(host, channelId);
+      await reached(await say('while it was given'));
+      await readsHistory(host, stream, 'while it was given');
+
+      await user.ok('DELETE', 'users/me/subscriptions', { subscriptions: [stream], principals: [botId] });
+      await unregistered(host, channelId);
+      const between = await say('after it was taken away');
+      await historyRefused(host, stream, 'after it was taken away');
+
+      await subscribe([botId]);
+      await registered(host, channelId);
+      await reached(await say('given again'));
+      await readsHistory(host, stream, 'given again');
+      assert.equal(pushed.some((p) => p.origin.messageId === String(between)), false, 'what was said between is not delivered');
+    } finally {
+      await stop();
+    }
+  });
+}
+
+test('end to end: in subscribed mode listen opens a public stream to the host, and unlisten closes it', async () => {
+  const stream = uniqueName('e2e-listen');
+  const channelId = `zulip:${stream}`;
+  await user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: stream }], principals: [await user.myId()] });
+  await user.ok('POST', 'messages', { type: 'stream', to: stream, topic: 'here', content: 'already said' });
+  const { host, stop } = await serve({ ZULIP_STREAMS_MODE: 'subscribed' });
+  try {
+    await historyRefused(host, stream, 'already said');
+    const listening = await callTool(host, 'listen', { channels: [stream] });
+    assert.equal(listening.refused, false, listening.text);
+    await registered(host, channelId);
+    await readsHistory(host, stream, 'already said');
+    const left = await callTool(host, 'unlisten', { channels: [stream] });
+    assert.equal(left.refused, false, left.text);
+    assert.deepEqual(JSON.parse(left.text).removed, [stream]);
+    await historyRefused(host, stream, 'already said');
+    await unregistered(host, channelId);
   } finally {
     await stop();
   }

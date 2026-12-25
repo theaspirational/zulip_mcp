@@ -1,4 +1,5 @@
 import type { IncomingChannelMessage } from '@animalabs/mcpl-core';
+import type { ReadStamp } from './stream-read-gate.js';
 
 declare const channelKeyBrand: unique symbol;
 
@@ -30,9 +31,10 @@ export function streamIdOfKey(key: ChannelKey): number | null {
 export type KeyedMessage = Omit<IncomingChannelMessage, 'channelId'> & {
   key: ChannelKey;
   streamNameShown?: string;
+  read?: ReadStamp;
 };
 
 export function toWire(message: KeyedMessage, channelId: string): IncomingChannelMessage {
-  const { key: _key, streamNameShown: _shown, ...rest } = message;
+  const { key: _key, streamNameShown: _shown, read: _read, ...rest } = message;
   return { ...rest, channelId };
 }

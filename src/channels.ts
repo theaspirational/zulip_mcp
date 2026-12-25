@@ -11,8 +11,9 @@ import type {
   ChannelsRegisterResult,
   IncomingChannelMessage,
 } from '@animalabs/mcpl-core';
-import { toWire, type ChannelKey, type KeyedMessage } from './channel-key.js';
+import { streamIdOfKey, toWire, type ChannelKey, type KeyedMessage } from './channel-key.js';
 import type { ChannelIds } from './channel-ids.js';
+import type { ReadStamp } from './stream-read-gate.js';
 import type { CapabilityGrant } from './grant.js';
 import { McplRpcError, capabilityDenied } from './errors.js';
 import type { PlatformAdapter, PlatformSystemEvent, RoutingHints } from './platforms/adapter.js';
@@ -307,6 +308,12 @@ export class ChannelManager {
     this.ids.forget(channelId);
   }
 
+  purgeWithdrawn(key: ChannelKey): void {
+    this.batchBuffer.delete(key);
+    this.lastIncoming.delete(key);
+    this.typingTopic.delete(key);
+  }
+
   retireId(channelId: string): boolean {
     const wasOpen = this.openChannels.has(channelId);
     this.unannounced.delete(channelId);
@@ -439,14 +446,15 @@ export class ChannelManager {
     this.enqueue(key, message);
   }
 
-  noteConversation(key: ChannelKey, message: Pick<KeyedMessage, 'messageId' | 'threadId' | 'metadata'>): boolean {
+  noteConversation(key: ChannelKey, message: Pick<KeyedMessage, 'messageId' | 'threadId' | 'metadata' | 'read'>): boolean {
     const meta = isRecord(message.metadata) ? message.metadata : undefined;
     if (meta?.reaction === true || meta?.pollVote === true || typeof meta?.change === 'string') return false;
     const id = Number(message.messageId);
     const from = this.lastIncoming.get(key)?.from;
     if (Number.isFinite(id) && from !== undefined && id < from) return false;
+    const read = message.read?.filter(([streamId]) => streamId === streamIdOfKey(key));
     this.lastIncoming.set(key, {
-      hints: { threadId: message.threadId, metadata: meta },
+      hints: { threadId: message.threadId, metadata: meta, ...(read ? { read } : {}) },
       ...(Number.isFinite(id) ? { from: id } : {}),
     });
     return true;
@@ -455,7 +463,7 @@ export class ChannelManager {
   followMove(key: ChannelKey, messageIds: string[], topic: string): void {
     const last = this.lastIncoming.get(key);
     if (last?.from === undefined || !messageIds.some((id) => Number(id) === last.from)) return;
-    this.lastIncoming.set(key, { hints: { threadId: topic || undefined, metadata: { ...last.hints.metadata, topic } }, from: last.from });
+    this.lastIncoming.set(key, { hints: { ...last.hints, threadId: topic || undefined, metadata: { ...last.hints.metadata, topic } }, from: last.from });
   }
 
   hintsOf(key: ChannelKey): { from?: number; topic?: string } | undefined {
@@ -491,7 +499,7 @@ export class ChannelManager {
     });
   }
 
-  notifyChannel(key: ChannelKey, text: string, metadata: Record<string, unknown>): void {
+  notifyChannel(key: ChannelKey, text: string, metadata: Record<string, unknown>, read?: ReadStamp): void {
     if (!this.isKeyOpen(key)) return;
     this.enqueue(key, {
       key,
@@ -500,6 +508,7 @@ export class ChannelManager {
       timestamp: new Date().toISOString(),
       content: [{ type: 'text', text }],
       metadata: { ...metadata, system: true },
+      ...(read ? { read } : {}),
     });
   }
 

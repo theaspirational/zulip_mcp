@@ -13,6 +13,8 @@ import { DEFAULT_CONTEXT_POSITION, type ContextPosition } from './feature-sets.j
 import { FiltersPlane } from './filters.js';
 import { DEFAULT_BACKSCROLL, ZulipAdapter } from './platforms/zulip.js';
 import { StreamDirectory } from './stream-directory.js';
+import { StreamReadGate } from './stream-read-gate.js';
+import { parseStreamsMode } from './subscriptions.js';
 import { DEFAULT_CATCHUP_LIMIT, ZulipMcplServer } from './server.js';
 import { pollsEnabled } from './polls.js';
 import { DEFAULT_MISSED_BLOCK_MAX_CHARS } from './delivery.js';
@@ -78,6 +80,7 @@ async function main(): Promise<void> {
     console.error('Usage: zulip-mcp-server [--stdio | --tcp <port>]');
     process.exit(1);
   }
+  const streamsMode = parseStreamsMode(process.env.ZULIP_STREAMS_MODE);
   const inline = resolveInlineOptions();
   const decoderProblem = await checkImageDecoder(inline);
   if (decoderProblem) {
@@ -99,6 +102,7 @@ async function main(): Promise<void> {
   const formatTime = agentLineTimeFormatter();
   const maxMessageLength = maxMessageLengthFromEnv();
   const directory = new StreamDirectory();
+  const gate = streamsMode === 'subscribed' ? new StreamReadGate(filters, directory) : undefined;
   void subscribeConfigured(session.api, directory, process.env.ZULIP_SUBSCRIBE);
   const polls = pollsEnabled();
   const adapter = new ZulipAdapter(session.api, session, {
@@ -113,8 +117,9 @@ async function main(): Promise<void> {
     maxMessageLength,
     contextPosition: contextPositionFromEnv(),
     polls,
+    gate,
   });
-  const tools = new ZulipToolRuntime(session, stateDir, { uploader, uploadPolicy, formatTime, maxMessageLength, messageIds, polls });
+  const tools = new ZulipToolRuntime(session, stateDir, { uploader, uploadPolicy, formatTime, maxMessageLength, messageIds, polls, gate });
   tools.setReactionPolicy({
     suppressed: (name, code, type) => filters.reactionSuppressed(name, code, type),
   });
@@ -131,6 +136,7 @@ async function main(): Promise<void> {
     formatTime,
     filters,
     directory,
+    gate,
     messageIds,
     attachments: {
       source: {

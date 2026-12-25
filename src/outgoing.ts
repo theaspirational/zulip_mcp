@@ -1,6 +1,6 @@
 import { LEGACY_IDS, type MessageIds } from './message-ids.js';
-import { agentSafeError } from './agent-errors.js';
-import { isRefusal, type ZulipApi, type ZulipRefusal, type ZulipSuccess } from './zulip-api.js';
+import { agentSafeError, tellAgent } from './agent-errors.js';
+import { isRefusal, withRefusalText, type ZulipApi, type ZulipRefusal, type ZulipSuccess } from './zulip-api.js';
 import { withAttachmentLinks, type UploadedFile } from './uploads.js';
 import { blankLineAboveTables } from './tables.js';
 import { audienceOf, linkMessages, type Unlinkable } from './message-links.js';
@@ -23,7 +23,7 @@ export interface SendResult {
 }
 
 export class SendRefused extends Error {
-  constructor(readonly answer: ZulipRefusal) {
+  constructor(readonly answer: ZulipRefusal, readonly receipt = '') {
     super(answer.msg ?? answer.code ?? 'Zulip refused the message');
     this.name = 'SendRefused';
   }
@@ -63,9 +63,10 @@ export function namePosted<E extends Error>(err: E, posted: readonly number[], m
   const formatted = posted.map(id => messageIds.format(id));
   const ids = n === 1 ? String(formatted[0]) : `${formatted.slice(0, -1).join(', ')} and ${formatted[n - 1]}`;
   const parts = n === 1 ? 'part 1' : n === 2 ? 'parts 1 and 2' : `parts 1 to ${n}`;
-  err.message = `Posted as message${n === 1 ? '' : 's'} ${ids} (${parts}) before the send stopped; ` +
-    `sending the whole text again posts ${n === 1 ? 'that part' : 'those parts'} twice. ${err.message}`;
-  return err;
+  return tellAgent(err, {
+    before: `Posted as message${n === 1 ? '' : 's'} ${ids} (${parts}) before the send stopped; ` +
+      `sending the whole text again posts ${n === 1 ? 'that part' : 'those parts'} twice. `,
+  });
 }
 
 export class NothingToSend extends Error {
@@ -104,11 +105,9 @@ export async function sendMessage(
       answer = await api.requestAnswer<{ id: number }>('POST', '/messages', { ...destination, content: part });
     } catch (error) {
       if (!receipt) throw error;
-      const safe = agentSafeError(error);
-      safe.message += receipt;
-      throw safe;
+      throw tellAgent(agentSafeError(error), { after: receipt });
     }
-    if (isRefusal(answer)) throw new SendRefused(receipt ? { ...answer, msg: (answer.msg ?? answer.code ?? 'Zulip refused the message') + receipt } : answer);
+    if (isRefusal(answer)) throw tellAgent(new SendRefused(receipt ? withRefusalText(answer, (answer.msg ?? answer.code ?? 'Zulip refused the message') + receipt) : answer, receipt), { after: receipt });
     const chunk = { id: answer.id, content: part };
     chunks.push(chunk);
     last = answer;

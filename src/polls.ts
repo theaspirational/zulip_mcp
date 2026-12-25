@@ -1,3 +1,4 @@
+import { AgentTextError } from './refusals.js';
 import type { ZulipApi } from './zulip-api.js';
 import type { ZulipRawMessage } from './history.js';
 
@@ -96,18 +97,18 @@ export function reconstructPoll(submessages: unknown, onlyVoterId?: number): Pol
 }
 
 export function resolvePollOption(state: PollState, value: unknown): PollOption {
-  if (typeof value !== 'string' || !value) throw new Error('option must be a nonempty option key or exact text');
+  if (typeof value !== 'string' || !value) throw new AgentTextError('option must be a nonempty option key or exact text');
   const matches = [...state.options.values()].filter((o) => o.key === value || o.text === value);
-  if (matches.length === 0) throw new Error('unknown poll option; use a key or exact text from get_poll_results');
-  if (matches.length > 1) throw new Error('ambiguous poll option; use an unambiguous key from get_poll_results');
+  if (matches.length === 0) throw new AgentTextError('unknown poll option; use a key or exact text from get_poll_results');
+  if (matches.length > 1) throw new AgentTextError('ambiguous poll option; use an unambiguous key from get_poll_results');
   return matches[0];
 }
 
 export function pollContent(question: unknown, options: unknown): string {
   const line = (text: unknown) => typeof text === 'string' && text.trim() !== '' && !/[\r\n]/.test(text);
-  if (!line(question)) throw new Error('question must be a nonempty single line');
+  if (!line(question)) throw new AgentTextError('question must be a nonempty single line');
   if (!Array.isArray(options) || options.length < 2 || !options.every(line)) {
-    throw new Error('options must contain at least two nonempty single-line strings');
+    throw new AgentTextError('options must contain at least two nonempty single-line strings');
   }
   return `/poll ${question}\n${options.join('\n')}`;
 }

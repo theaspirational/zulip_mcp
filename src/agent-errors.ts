@@ -16,6 +16,27 @@ export function attachmentDownloadFailure(error: unknown): { refused: boolean; s
   return { refused: facts.completed === true, status: facts.status, timeoutSeconds: facts.timeoutSeconds, retryAfterSeconds: facts.retryAfterSeconds };
 }
 
+export function isTransportError(error: unknown): boolean {
+  return error instanceof Error && (nativeTransportErrors.has(error) || (safeTransport in error));
+}
+
+const agentFacts = Symbol('agentFacts');
+type AgentFacts = { before: string; after: string };
+
+export function tellAgent<E extends Error>(error: E, facts: Partial<AgentFacts>): E {
+  const told = (error as { [agentFacts]?: AgentFacts })[agentFacts];
+  const now = { before: `${facts.before ?? ''}${told?.before ?? ''}`, after: `${told?.after ?? ''}${facts.after ?? ''}` };
+  Object.defineProperty(error, agentFacts, { value: now, configurable: true });
+  const after = facts.after !== undefined && !error.message.endsWith(facts.after) ? facts.after : '';
+  error.message = `${facts.before ?? ''}${error.message}${after}`;
+  return error;
+}
+
+export function factsForAgent(errors: unknown[]): AgentFacts {
+  const told = errors.map((e) => (e as { [agentFacts]?: AgentFacts })[agentFacts]).filter((f) => f !== undefined);
+  return { before: told.map((f) => f.before).join(''), after: told.map((f) => f.after).reverse().join('') };
+}
+
 const loggedDiagnostics = new WeakSet<Error>();
 
 /** Contextual boundaries must not log an error already logged by an inner boundary. */

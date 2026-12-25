@@ -1,5 +1,8 @@
 import { LEGACY_IDS, type MessageIds } from "./message-ids.js";
-import { agentSafeError } from "./agent-errors.js";
+import { agentSafeError, isTransportError, tellAgent } from "./agent-errors.js";
+import { AgentTextError, StreamPolicyError } from "./refusals.js";
+import { subscribedError } from "./tool-errors.js";
+import type { StreamReadGate } from "./stream-read-gate.js";
 import { validateMessageLinks } from "./message-links.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,6 +10,7 @@ import { homedir } from "node:os";
 import type { ContentBlock } from "@animalabs/mcpl-core";
 import {
   cleanContent,
+  extractZulipAttachments,
   fetchAttachmentBytes,
   parseZulipAttachmentUrl,
   toFetchResult,
@@ -46,11 +50,12 @@ export interface ReactionPolicy {
 }
 
 export interface PollFilters {
-  streamAllowed(streamName: string): boolean;
+  streamAllowed(streamName: string, streamId?: number): boolean;
   streamMuted(streamName: string): boolean;
   dmAllowed(sender: { id: number; email: string }): boolean;
 }
 
+const SUBSCRIPTIONS_UNREAD = "Zulip made the change, but the bot's subscriptions could not be read again yet; streams cannot be read until they are.";
 const POLL_TOOLS = new Set(["send_poll", "get_poll_results", "vote_poll"]);
 
 const SHOW_ALL: ReactionPolicy = { suppressed: () => false };
@@ -77,6 +82,7 @@ export interface ChannelState {
   channelName: string;
   lastReadMessageId: number | string;
   subscribed: boolean;
+  streamId?: number;
 }
 
 interface SessionState {
@@ -118,6 +124,15 @@ export type FollowSeen = "sure" | "unsure" | { follows: number | undefined };
 export interface AnswerHints {
   followed(key: ChannelKey): { from?: number; topic?: string } | undefined;
   follow(key: ChannelKey, from: number, readTopic: string | undefined, topic: string): Promise<FollowSeen>;
+}
+
+async function ownWords<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof Error && Object.getPrototypeOf(error) === Error.prototype && !isTransportError(error)) throw new AgentTextError(error.message, { cause: error });
+    throw error;
+  }
 }
 
 export function parseDate(dateStr: string | undefined, defaultDate: Date): Date {
@@ -175,13 +190,13 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 
 function positiveIdArg(name: string, value: unknown): number {
   const id = typeof value === "string" && /^[0-9]+$/.test(value) ? Number(value) : value;
-  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new Error(`${name} must be a positive integer`);
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new AgentTextError(`${name} must be a positive integer`);
   return id;
 }
 
 function destinationArgs(args: Record<string, any>): Record<string, any> {
   const asked = { reply_to: args.reply_to ?? undefined, to: args.to ?? undefined, topic: args.topic ?? undefined, type: args.type ?? undefined };
-  if (asked.reply_to === undefined && (asked.to === undefined || asked.type === undefined)) throw new Error("type and to are required without reply_to");
+  if (asked.reply_to === undefined && (asked.to === undefined || asked.type === undefined)) throw new AgentTextError("type and to are required without reply_to");
   return asked;
 }
 
@@ -233,6 +248,8 @@ export class ZulipToolRuntime {
   private readonly api: ZulipApi;
   private readonly sessionId: string;
   private readonly monitoredChannels = new Map<string, ChannelState>();
+  private readonly monitoredSince = new WeakMap<ChannelState, number>();
+  private readonly gate: StreamReadGate | null;
 
   private reactionPolicy: ReactionPolicy = SHOW_ALL;
   private pollFilters: PollFilters | null = null;
@@ -246,6 +263,8 @@ export class ZulipToolRuntime {
   /** Streams `listen` just subscribed the bot to, so they can be registered
    *  without waiting for a refresh or an event (#20). */
   onSubscribed: ((streams: string[]) => SubscriptionRegistration | Promise<SubscriptionRegistration | void> | void) | null = null;
+
+  onSubscriptionChanged: (() => Promise<boolean>) | null = null;
 
   channelIds: ChannelIds | null = null;
 
@@ -265,10 +284,10 @@ export class ZulipToolRuntime {
         if (parsed.kind === "stream") out.set(name, parsed.streamId);
         continue;
       }
-      const former = "refusal" in answer ? ids.directory.formerOf(name) : undefined;
+      const former = "refusal" in answer ? ids.renamed(name) : undefined;
       if (former) renamed.push(`Zulip stream #${name} was renamed #${former.current}.`);
     }
-    if (renamed.length > 0) throw new Error(`${renamed.join(" ")} Nothing went to Zulip.`);
+    if (renamed.length > 0) throw new AgentTextError(`${renamed.join(" ")} Nothing went to Zulip.`);
     return out;
   }
 
@@ -279,11 +298,11 @@ export class ZulipToolRuntime {
     try {
       id = (await this.api.request<{ stream_id?: unknown }>("GET", "/get_stream_id", `looking up stream ${JSON.stringify(name)}`, { stream: name })).stream_id;
     } catch (err) {
-      if (err instanceof ZulipNoAnswer) throw err;
+      if (err instanceof ZulipNoAnswer || err instanceof StreamPolicyError) throw err;
       const text = (err as Error).message;
-      throw new Error(`${text}${/[.!?]$/.test(text) ? "" : "."} list_streams gives each stream's name.`);
+      throw new AgentTextError(`${text}${/[.!?]$/.test(text) ? "" : "."} list_streams gives each stream's name.`);
     }
-    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new Error(`Zulip's answer to looking up stream ${JSON.stringify(name)} gave no stream id.`);
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new AgentTextError(`Zulip's answer to looking up stream ${JSON.stringify(name)} gave no stream id.`);
     return id;
   }
 
@@ -330,11 +349,12 @@ export class ZulipToolRuntime {
   constructor(
     private readonly session: ZulipSession,
     private readonly stateDir: string = STATE_DIR,
-    options: { messageIds?: MessageIds; uploader?: Uploader; uploadPolicy?: UploadPolicy; formatTime?: (d: Date) => string; maxMessageLength?: number; polls?: boolean } = {},
+    options: { messageIds?: MessageIds; uploader?: Uploader; uploadPolicy?: UploadPolicy; formatTime?: (d: Date) => string; maxMessageLength?: number; polls?: boolean; gate?: StreamReadGate } = {},
   ) {
     this.polls = options.polls === true;
     this.messageIds = options.messageIds ?? LEGACY_IDS;
-    this.api = session.api;
+    this.gate = options.gate ?? null;
+    this.api = this.gate?.api(session.api, { hideRefusals: true }) ?? session.api;
     this.sessionId = session.sessionId;
     this.formatTime = options.formatTime ?? agentLineTimeFormatter();
     this.maxMessageLength = options.maxMessageLength ?? ZULIP_MAX_MESSAGE_LENGTH;
@@ -344,7 +364,7 @@ export class ZulipToolRuntime {
   }
 
   private requireUploader(): Uploader {
-    if (!this.uploader) throw new Error("file uploads need the realm URL and bot credentials (ZULIP_REALM + ZULIP_EMAIL/ZULIP_API_KEY, or a zuliprc)");
+    if (!this.uploader) throw new AgentTextError("file uploads need the realm URL and bot credentials (ZULIP_REALM + ZULIP_EMAIL/ZULIP_API_KEY, or a zuliprc)");
     return this.uploader;
   }
 
@@ -352,7 +372,8 @@ export class ZulipToolRuntime {
     if (args.attachments === undefined || args.attachments === null) return [];
     if (Array.isArray(args.attachments) && args.attachments.length === 0) return [];
     const uploader = this.requireUploader();
-    return uploadPrepared(uploader, await prepareAttachments(args.attachments, this.uploadPolicy), this.uploadPolicy);
+    const prepared = await ownWords(() => prepareAttachments(args.attachments, this.uploadPolicy));
+    return ownWords(() => uploadPrepared(uploader, prepared, this.uploadPolicy));
   }
 
   setReactionPolicy(policy: ReactionPolicy): void {
@@ -361,6 +382,46 @@ export class ZulipToolRuntime {
 
   setPollFilters(filters: PollFilters): void {
     this.pollFilters = filters;
+  }
+
+  purgeWithdrawn(gone: (streamId: number) => boolean): void {
+    for (const [name, state] of this.monitoredChannels) {
+      const streamId = this.monitoredId(name, state);
+      if (streamId !== undefined && gone(streamId)) this.monitoredChannels.delete(name);
+    }
+  }
+
+  private monitoredId(name: string, state = this.monitoredChannels.get(name)): number | undefined {
+    return state?.streamId ?? this.gate?.idOf(name);
+  }
+
+  private visibleMonitored(): Map<string, ChannelState> {
+    const gate = this.gate;
+    if (!gate) return this.monitoredChannels;
+    return new Map([...this.monitoredChannels].filter(([name, state]) => {
+      const streamId = this.monitoredId(name, state);
+      if (!gate.allowed(streamId) || !gate.survives(streamId!, this.monitoredSince.get(state) ?? 0)) return false;
+      gate.assert(streamId);
+      return true;
+    }));
+  }
+
+  private monitor(name: string, lastReadMessageId: number): void {
+    const state: ChannelState = { channelName: name, lastReadMessageId, subscribed: true };
+    if (this.gate) {
+      state.streamId = this.gate.named(name);
+      this.monitoredSince.set(state, this.gate.checkpoint());
+    }
+    this.monitoredChannels.set(name, state);
+  }
+
+  private monitoredOperand(name: string): string | number {
+    return this.gate ? this.monitoredId(name) ?? this.gate.named(name) : name;
+  }
+
+  private errorText(error: unknown): string {
+    const message = error instanceof Error ? agentSafeError(error).message : String(error);
+    return this.gate ? subscribedError(error) : message;
   }
 
   private async send(destination: Destination, content: string, args: Record<string, any>, channelId: string) {
@@ -378,7 +439,7 @@ export class ZulipToolRuntime {
       });
     } catch (err) {
       if (err instanceof SendRefused) {
-        throw namePosted(new Error(`${posted.length > 0 ? "Zulip: " : ""}${err.message}`), posted, this.messageIds);
+        throw namePosted(new AgentTextError(`${posted.length > 0 ? "Zulip: " : ""}${err.message}`), posted, this.messageIds);
       }
       if (err instanceof MessageLinkRefused) {
         err.message += " Nothing was sent.";
@@ -390,18 +451,18 @@ export class ZulipToolRuntime {
 
   private async replyDestination(args: Record<string, any>) {
     const id = numberOrUndefined(args.reply_to);
-    if (!Number.isSafeInteger(id)) throw new Error("reply_to must be an integer message id");
-    if (args.to !== undefined) throw new Error("reply_to sets the destination; omit to");
+    if (!Number.isSafeInteger(id)) throw new AgentTextError("reply_to must be an integer message id");
+    if (args.to !== undefined) throw new AgentTextError("reply_to sets the destination; omit to");
     const result = await this.api.requestAnswer<{ message?: any }>("GET", `/messages/${id}`);
     if (result.result === "error") {
-      throw new Error(`Zulip refused reply_to ${this.messageIds.format(id!)}${result.code ? ` (${result.code})` : ""}: ${result.msg ?? "unknown error"}`);
+      throw new AgentTextError(`Zulip refused reply_to ${this.messageIds.format(id!)}${result.code ? ` (${result.code})` : ""}: ${result.msg ?? "unknown error"}`);
     }
     const message = result.message;
-    const unreadable = () => new Error(`reply_to ${this.messageIds.format(id!)} has no readable destination`);
+    const unreadable = () => new AgentTextError(`reply_to ${this.messageIds.format(id!)} has no readable destination`);
     if (!message || !["stream", "private"].includes(message.type)) throw unreadable();
     const type = args.type === "direct" ? "private" : args.type === "channel" ? "stream" : args.type;
     if (type !== undefined && type !== message.type) {
-      throw new Error(`reply_to ${this.messageIds.format(id!)}: type disagrees with the referenced message`);
+      throw new AgentTextError(`reply_to ${this.messageIds.format(id!)}: type disagrees with the referenced message`);
     }
     if (message.type === "stream") {
       const name = message.display_recipient;
@@ -412,7 +473,7 @@ export class ZulipToolRuntime {
         ? { type: message.type, to: message.stream_id ?? name, topic: message.subject, channelId: channelId ?? named, receipt: { channelId, channel: name, topic: message.subject } }
         : { type: message.type, to: message.stream_id ?? name, topic: args.topic, channelId: channelId ?? named, receipt: { channelId, channel: name } };
     }
-    if (args.topic !== undefined) throw new Error(`reply_to ${this.messageIds.format(id!)} is a direct message, which has no topic; omit topic`);
+    if (args.topic !== undefined) throw new AgentTextError(`reply_to ${this.messageIds.format(id!)} is a direct message, which has no topic; omit topic`);
 
     const recipients: ZulipRecipient[] = message.display_recipient;
     if (!Array.isArray(recipients) || recipients.length === 0 || recipients.some((r) => !Number.isSafeInteger(r?.id))) {
@@ -431,7 +492,7 @@ export class ZulipToolRuntime {
     }
     const { type, to, topic } = args;
     if (topic === undefined && (type === "stream" || type === "channel")) {
-      throw new Error("topic is required for a stream message: name one, or use reply_to to answer a message where it is");
+      throw new AgentTextError("topic is required for a stream message: name one, or use reply_to to answer a message where it is");
     }
     const isDm = type === "private" || type === "direct";
     const channelId = type === "private" && Array.isArray(to) && to.every((t: unknown) => typeof t === "number")
@@ -444,23 +505,23 @@ export class ZulipToolRuntime {
 
   private async pollMessage(messageId: number): Promise<any> {
     const { message } = await this.api.request<{ message?: any }>("GET", `/messages/${messageId}`, `reading poll ${this.messageIds.format(messageId)}`, { apply_markdown: false }, { timeoutMs: POLL_READ_TIMEOUT_MS });
-    if (message?.id !== messageId) throw new Error("Zulip's answer carried no such message");
+    if (message?.id !== messageId) throw new AgentTextError("Zulip's answer carried no such message");
     return message;
   }
 
   private requirePollVisible(message: any, self: number): void {
     const filters = this.pollFilters;
     if (message.type === "stream" && Number.isSafeInteger(message.stream_id) && typeof message.display_recipient === "string") {
-      if (filters && (!filters.streamAllowed(message.display_recipient) || filters.streamMuted(message.display_recipient))) {
-        throw new Error("poll conversation is not visible under the stream read policy");
+      if (filters && (!filters.streamAllowed(message.display_recipient, message.stream_id) || filters.streamMuted(message.display_recipient))) {
+        throw new AgentTextError("poll conversation is not visible under the stream read policy");
       }
       return;
     }
     const parties = message.type === "private" && Array.isArray(message.display_recipient) ? (message.display_recipient as ZulipRecipient[]) : [];
-    if (!parties.some((r) => r.id === self)) throw new Error("poll conversation is not visible");
+    if (!parties.some((r) => r.id === self)) throw new AgentTextError("poll conversation is not visible");
     const others = parties.filter((r) => r.id !== self);
     if (filters && others.length > 0 && !others.some((r) => filters.dmAllowed({ id: r.id, email: r.email ?? "" }))) {
-      throw new Error("poll conversation is not visible under the DM read policy");
+      throw new AgentTextError("poll conversation is not visible under the DM read policy");
     }
   }
 
@@ -470,7 +531,7 @@ export class ZulipToolRuntime {
     if (dmIds) return { query: { dmUserIds: dmIds }, channel: dmChannelIdFor(dmIds), channelId: dmChannelIdFor(dmIds), isDm: true };
     const ids = this.channelIds;
     const answer = ids ? await ids.keyOf(asId, { byName: !channel.startsWith("zulip:") }) : null;
-    if (answer && "refusal" in answer) throw new Error(answer.refusal);
+    if (answer && "refusal" in answer) throw new AgentTextError(answer.refusal);
     if (ids && answer && "key" in answer) {
       const parsed = parseKey(answer.key);
       if (parsed.kind === "stream") {
@@ -526,6 +587,10 @@ export class ZulipToolRuntime {
   }
 
   async handleToolCall(name: string, args: any): Promise<any> {
+    return this.gate ? this.gate.run(() => this.handleScopedCall(name, args)) : this.handleScopedCall(name, args);
+  }
+
+  private async handleScopedCall(name: string, args: any): Promise<any> {
     args = { ...(args ?? {}) };
     const warnings: string[] = [];
     const bare = (field: string) => () => {
@@ -536,9 +601,9 @@ export class ZulipToolRuntime {
       }
     };
     const fields = ['send_message', 'send_poll'].includes(name) ? ['reply_to'] : name === 'fetch_history' ? ['before', 'after']
-      : ['edit_message', 'move_messages', 'delete_message', 'add_reaction', 'remove_reaction', 'fetch_around', 'get_poll_results', 'vote_poll'].includes(name) ? ['message_id'] : [];
+      : ['edit_message', 'move_messages', 'delete_message', 'add_reaction', 'remove_reaction', 'fetch_around', 'get_poll_results', 'vote_poll', ...(this.gate ? ['fetch_attachment'] : [])].includes(name) ? ['message_id'] : [];
     try {
-      if (POLL_TOOLS.has(name) && !this.polls) throw new Error(`Unknown tool: ${name}`);
+      if (POLL_TOOLS.has(name) && !this.polls) throw new AgentTextError(`Unknown tool: ${name}`);
       if (this.messageIds.mode !== 'legacy') {
         for (const field of fields) {
           // Compat preserves padded decimal read anchors and empty/default history cursors.
@@ -562,7 +627,7 @@ export class ZulipToolRuntime {
           .map(field => `${field}=${this.messageIds.format(args[field])}`).join(', ');
         err.message = `${name}${references ? ` (${references})` : ''}: ${err.message}`;
       }
-      if (warnings.length) err.message += `\n${warnings.join('\n')}`;
+      if (warnings.length) tellAgent(err, { after: `\n${warnings.join('\n')}` });
       throw err;
     }
   }
@@ -583,18 +648,14 @@ export class ZulipToolRuntime {
               anchor: "newest",
               num_before: 1,
               num_after: 0,
-              narrow: [["stream", channelName]],
+              narrow: [["stream", this.monitoredOperand(channelName)]],
             });
 
             const lastMessageId = messages.messages.length > 0
               ? messages.messages[0].id
               : 0;
 
-            monitoredChannels.set(channelName, {
-              channelName,
-              lastReadMessageId: lastMessageId,
-              subscribed: true,
-            });
+            this.monitor(channelName, lastMessageId);
 
             results.push({
               channel: channelName,
@@ -605,7 +666,7 @@ export class ZulipToolRuntime {
             results.push({
               channel: channelName,
               status: "error",
-              error: error instanceof Error ? agentSafeError(error).message : String(error),
+              error: this.errorText(error),
             });
           }
         }
@@ -614,7 +675,7 @@ export class ZulipToolRuntime {
 
         return {
           session_id: this.sessionId,
-          monitored_count: monitoredChannels.size,
+          monitored_count: this.visibleMonitored().size,
           channels: results,
         };
       }
@@ -623,8 +684,8 @@ export class ZulipToolRuntime {
         const channels: string[] = args.channels;
 
         if (!channels || channels.length === 0) {
-          const stopped = Array.from(monitoredChannels.keys());
-          monitoredChannels.clear();
+          const stopped = Array.from(this.visibleMonitored().keys());
+          for (const channel of stopped) monitoredChannels.delete(channel);
           this.saveState();
           return {
             message: "Stopped monitoring all channels",
@@ -633,8 +694,9 @@ export class ZulipToolRuntime {
         }
 
         const stopped: string[] = [];
+        const visible = this.visibleMonitored();
         for (const channel of channels) {
-          if (monitoredChannels.has(channel)) {
+          if (visible.has(channel)) {
             monitoredChannels.delete(channel);
             stopped.push(channel);
           }
@@ -644,14 +706,14 @@ export class ZulipToolRuntime {
 
         return {
           stopped_channels: stopped,
-          still_monitoring: Array.from(monitoredChannels.keys()),
+          still_monitoring: Array.from(this.visibleMonitored().keys()),
         };
       }
 
       case "listen": {
         const channels: string[] = args.channels;
         if (!Array.isArray(channels) || channels.length === 0) {
-          throw new Error("channels array is required and must be non-empty");
+          throw new AgentTextError("channels array is required and must be non-empty");
         }
         await this.streamIdsByName(channels);
         const result = await api.requestAnswer<any>("POST", "/users/me/subscriptions", {
@@ -660,8 +722,9 @@ export class ZulipToolRuntime {
         // A stream the bot just joined is not in the host's channel list
         // yet; registering it here is what makes it openable without a
         // refresh or a restart (#20).
-        if (result?.result === "error") throw new Error(result.msg || "Zulip refused the subscription change.");
+        if (result?.result === "error") throw new AgentTextError(result.msg || "Zulip refused the subscription change.");
         const unauthorized: string[] = Array.isArray(result?.unauthorized) ? result.unauthorized : [];
+        const reread = result?.result === "success" ? await this.onSubscriptionChanged?.() : undefined;
         const joined = channels.filter((name) => !unauthorized.includes(name));
         const registration = result?.result === "success" && joined.length > 0
           ? await this.onSubscribed?.(joined)
@@ -684,29 +747,32 @@ export class ZulipToolRuntime {
                       : undefined,
               }
             : {}),
+          ...(reread === false ? { note: SUBSCRIPTIONS_UNREAD } : {}),
         };
       }
 
       case "unlisten": {
         const channels: string[] = args.channels;
         if (!Array.isArray(channels) || channels.length === 0) {
-          throw new Error("channels array is required and must be non-empty");
+          throw new AgentTextError("channels array is required and must be non-empty");
         }
         await this.streamIdsByName(channels);
         const result = await api.requestAnswer<any>("DELETE", "/users/me/subscriptions", {
           subscriptions: channels,
         });
-        if (result?.result === "error") throw new Error(result.msg || "Zulip refused the subscription change.");
+        if (result?.result === "error") throw new AgentTextError(result.msg || "Zulip refused the subscription change.");
+        const reread = await this.onSubscriptionChanged?.();
         return {
           result: result?.result,
           removed: result?.removed ?? [],
           not_removed: result?.not_removed ?? [],
           msg: result?.msg,
+          ...(reread === false ? { note: SUBSCRIPTIONS_UNREAD } : {}),
         };
       }
 
       case "get_monitored_channels": {
-        const channels = Array.from(monitoredChannels.values());
+        const channels = Array.from(this.visibleMonitored().values());
         return {
           monitored_count: channels.length,
           channels: channels.map(c => ({
@@ -727,7 +793,7 @@ export class ZulipToolRuntime {
         const startTimestamp = Math.floor(startDate.getTime() / 1000);
         const endTimestamp = Math.floor(endDate.getTime() / 1000);
 
-        const narrow: any[] = [["stream", args.channel]];
+        const narrow: any[] = [["stream", this.monitoredOperand(args.channel)]];
         if (args.topic) {
           narrow.push(["topic", args.topic]);
         }
@@ -750,12 +816,8 @@ export class ZulipToolRuntime {
         if (autoMonitor && result.messages.length > 0) {
           const latestMessageId = Math.max(...result.messages.map((m: any) => m.id));
 
-          if (!monitoredChannels.has(args.channel)) {
-            monitoredChannels.set(args.channel, {
-              channelName: args.channel,
-              lastReadMessageId: latestMessageId,
-              subscribed: true,
-            });
+          if (!this.visibleMonitored().has(args.channel)) {
+            this.monitor(args.channel, latestMessageId);
             monitoringStatus = "started_monitoring";
             this.saveState();
           } else {
@@ -764,7 +826,7 @@ export class ZulipToolRuntime {
             monitoringStatus = "updated_read_position";
             this.saveState();
           }
-        } else if (monitoredChannels.has(args.channel)) {
+        } else if (this.visibleMonitored().has(args.channel)) {
           monitoringStatus = "already_monitored";
         }
 
@@ -784,7 +846,7 @@ export class ZulipToolRuntime {
       }
 
       case "get_unread_messages": {
-        const channelsToCheck = args.channels || Array.from(monitoredChannels.keys());
+        const channelsToCheck = args.channels || Array.from(this.visibleMonitored().keys());
 
         if (channelsToCheck.length === 0) {
           return {
@@ -797,7 +859,7 @@ export class ZulipToolRuntime {
         const channelResults: any[] = [];
 
         for (const channelName of channelsToCheck) {
-          const state = monitoredChannels.get(channelName);
+          const state = this.visibleMonitored().get(channelName);
 
           if (!state) {
             channelResults.push({
@@ -813,7 +875,7 @@ export class ZulipToolRuntime {
               anchor: "newest",
               num_before: 200,
               num_after: 0,
-              narrow: [["stream", channelName]],
+              narrow: [["stream", this.monitoredOperand(channelName)]],
             });
 
             const unreadMessages = result.messages.filter((msg: any) =>
@@ -839,7 +901,7 @@ export class ZulipToolRuntime {
             channelResults.push({
               channel: channelName,
               status: "error",
-              error: error instanceof Error ? agentSafeError(error).message : String(error),
+              error: this.errorText(error),
             });
           }
         }
@@ -864,7 +926,7 @@ export class ZulipToolRuntime {
         const asked = destinationArgs(args);
         const hasText = typeof args.content === "string" && args.content.trim() !== "";
         const hasFiles = Array.isArray(args.attachments) && args.attachments.length > 0;
-        if (!hasText && !hasFiles) throw new Error("content is required (or at least one attachment)");
+        if (!hasText && !hasFiles) throw new AgentTextError("content is required (or at least one attachment)");
         const { destination, channelId, receipt } = await this.sendDestination(asked);
         const { chunks, last, uploaded } = await this.send(destination, hasText ? args.content : "", args, channelId);
         const ids = chunks.map((c) => c.id);
@@ -878,7 +940,7 @@ export class ZulipToolRuntime {
 
       case "send_poll": {
         const content = pollContent(args.question, args.options);
-        if ([...content].length > this.maxMessageLength) throw new Error("poll exceeds the message length limit; polls cannot be split");
+        if ([...content].length > this.maxMessageLength) throw new AgentTextError("poll exceeds the message length limit; polls cannot be split");
         const { destination, channelId, receipt } = await this.sendDestination(destinationArgs(args));
         const sent = await api.request<{ id: number }>("POST", "/messages", "sending poll", { ...destination, content });
         this.onSent?.({ messageId: String(sent.id), channelId, content });
@@ -889,7 +951,7 @@ export class ZulipToolRuntime {
         const messageId = positiveIdArg("message_id", args.message_id);
         const message = await this.pollMessage(messageId);
         const poll = reconstructPoll(message.submessages);
-        if (!poll) throw new Error("message has no supported poll widget");
+        if (!poll) throw new AgentTextError("message has no supported poll widget");
         const members = await within(this.members()).catch(() => []);
         const names = new Map<number, string>(members.map((u: any) => [u.user_id, u.full_name]));
         return pollResults(messageId, poll, (id) => names.get(id));
@@ -897,14 +959,14 @@ export class ZulipToolRuntime {
 
       case "vote_poll": {
         const messageId = positiveIdArg("message_id", args.message_id);
-        if (typeof args.option !== "string" || !args.option) throw new Error("option must be a nonempty option key or exact text");
-        if (args.vote !== undefined && typeof args.vote !== "boolean") throw new Error("vote must be a boolean");
+        if (typeof args.option !== "string" || !args.option) throw new AgentTextError("option must be a nonempty option key or exact text");
+        if (args.vote !== undefined && typeof args.vote !== "boolean") throw new AgentTextError("vote must be a boolean");
         const message = await this.pollMessage(messageId);
         const self = this.session.selfUserId;
-        if (self === null) throw new Error("this bot's user id is unavailable");
+        if (self === null) throw new AgentTextError("this bot's user id is unavailable");
         this.requirePollVisible(message, self);
         const poll = reconstructPoll(message.submessages, self);
-        if (!poll) throw new Error("message has no supported poll widget");
+        if (!poll) throw new AgentTextError("message has no supported poll widget");
         const option = resolvePollOption(poll, args.option);
         const voted = option.voters.has(self);
         const vote: boolean = args.vote ?? !voted;
@@ -920,10 +982,10 @@ export class ZulipToolRuntime {
 
       case "send_dm": {
         const wanted: string[] = Array.isArray(args.to) ? args.to.map(String) : [String(args.to ?? "")];
-        if (wanted.length === 0 || wanted.some((w) => !w.trim())) throw new Error("to must name at least one recipient");
+        if (wanted.length === 0 || wanted.some((w) => !w.trim())) throw new AgentTextError("to must name at least one recipient");
         const hasText = typeof args.content === "string" && args.content.trim() !== "";
         const hasFiles = Array.isArray(args.attachments) && args.attachments.length > 0;
-        if (!hasText && !hasFiles) throw new Error("content is required (or at least one attachment)");
+        if (!hasText && !hasFiles) throw new AgentTextError("content is required (or at least one attachment)");
         const ids = await Promise.all(wanted.map((w) => this.resolveUserId(w)));
         const { chunks, last: result, uploaded } = await this.send({ type: "private", to: ids }, hasText ? args.content : "", args, dmChannelIdFor(ids));
         const sent = chunks.map((c) => c.id);
@@ -937,9 +999,9 @@ export class ZulipToolRuntime {
 
       case "upload_file": {
         const uploader = this.requireUploader();
-        const prepared = await prepareAttachmentArg({ file: args.file, data: args.data, name: args.name, mime_type: args.mime_type }, this.uploadPolicy);
+        const prepared = await ownWords(() => prepareAttachmentArg({ file: args.file, data: args.data, name: args.name, mime_type: args.mime_type }, this.uploadPolicy));
         try {
-          const data = await prepared.read();
+          const data = await ownWords(() => prepared.read());
           const file = await uploader.upload({ name: prepared.name, mimeType: prepared.mimeType, data });
           return { ...file, size: data.length, markdown: attachmentMarkdown(file) };
         } finally {
@@ -949,7 +1011,7 @@ export class ZulipToolRuntime {
 
       case "edit_message": {
         const messageId = positiveIdArg("message_id", args.message_id);
-        if (typeof args.content !== "string") throw new Error("content must be a string");
+        if (typeof args.content !== "string") throw new AgentTextError("content must be a string");
         const edited = async (): Promise<Audience> => {
           const { message } = await api.request<{ message?: { type?: unknown; stream_id?: unknown } }>("GET", `/messages/${messageId}`, `reading message ${this.messageIds.format(messageId)}`, { apply_markdown: false, allow_empty_topic_name: true });
           return message?.type === "stream" && typeof message.stream_id === "number" ? { kind: "stream", id: message.stream_id } : { kind: "direct" };
@@ -972,7 +1034,7 @@ export class ZulipToolRuntime {
             ...(content === tabled ? [] : ["each [[msg:ID]] as its link"]),
           ];
           const posted = changes.length === 0 ? "" : ` as it would be posted, with ${changes.join(" and ")} (${[...args.content].length} as written)`;
-          throw new Error(`content is ${length} characters${posted}, above the message length of ${this.maxMessageLength}; an edit can't be split as a send is`);
+          throw new AgentTextError(`content is ${length} characters${posted}, above the message length of ${this.maxMessageLength}; an edit can't be split as a send is`);
         }
         return api.request("PATCH", `/messages/${messageId}`, `editing message ${this.messageIds.format(args.message_id)}`, { content });
       }
@@ -994,12 +1056,16 @@ export class ZulipToolRuntime {
         const messageId = positiveIdArg("message_id", args.message_id);
         const topic = args.topic ?? undefined;
         const stream = args.stream ?? undefined;
-        if (topic === undefined && stream === undefined) throw new Error("Give a topic, a stream, or both.");
-        if (topic !== undefined && typeof topic !== "string") throw new Error("topic must be a string.");
-        if (stream !== undefined && (typeof stream !== "string" || stream === "")) throw new Error("stream must be a stream's name.");
+        if (topic === undefined && stream === undefined) throw new AgentTextError("Give a topic, a stream, or both.");
+        if (topic !== undefined && typeof topic !== "string") throw new AgentTextError("topic must be a string.");
+        if (stream !== undefined && (typeof stream !== "string" || stream === "")) throw new AgentTextError("stream must be a stream's name.");
         const scope = args.scope;
-        if (typeof scope !== "string" || !Object.hasOwn(MOVE_SCOPES, scope)) throw new Error("scope must be one, later or all.");
+        if (typeof scope !== "string" || !Object.hasOwn(MOVE_SCOPES, scope)) throw new AgentTextError("scope must be one, later or all.");
         const streamId = stream === undefined ? undefined : await this.streamIdForName(stream);
+        if (this.gate) {
+          await api.request("GET", `/messages/${messageId}`, `reading message ${this.messageIds.format(messageId)}`, { apply_markdown: false });
+          if (streamId !== undefined) this.gate.assert(streamId);
+        }
         await api.request("PATCH", `/messages/${messageId}`, `moving message ${this.messageIds.format(messageId)}`, {
           propagate_mode: MOVE_SCOPES[scope],
           ...(topic !== undefined ? { topic } : {}),
@@ -1010,7 +1076,7 @@ export class ZulipToolRuntime {
         try {
           message = (await api.request<{ message?: any }>("GET", `/messages/${messageId}`, `reading message ${this.messageIds.format(messageId)} back`)).message;
         } catch (err) {
-          const diagnostic = agentSafeError(err).message;
+          const diagnostic = this.errorText(err);
           const readBackError = `move_messages (message_id=${this.messageIds.format(messageId)}): ${diagnostic} Inspect the moved message with fetch_around(message_id=${JSON.stringify(this.messageIds.format(messageId))}); do not repeat the move to retry its read-back.`;
           return { moved: true, asked, readBackError, note: MOVE_NOTE };
         }
@@ -1055,12 +1121,12 @@ export class ZulipToolRuntime {
       case "get_stream_topics": {
         const byName = args.stream !== undefined && args.stream !== null;
         const byId = args.stream_id !== undefined && args.stream_id !== null;
-        if (byName === byId) throw new Error("Give exactly one of stream and stream_id.");
-        if (byName && (typeof args.stream !== "string" || args.stream === "")) throw new Error("stream must be a stream's name.");
+        if (byName === byId) throw new AgentTextError("Give exactly one of stream and stream_id.");
+        if (byName && (typeof args.stream !== "string" || args.stream === "")) throw new AgentTextError("stream must be a stream's name.");
         const givenId = byId ? positiveIdArg("stream_id", args.stream_id) : undefined;
         const limit = args.limit ?? undefined;
         if (limit !== undefined && !(typeof limit === "number" && Number.isInteger(limit) && limit > 0)) {
-          throw new Error("limit must be a positive integer.");
+          throw new AgentTextError("limit must be a positive integer.");
         }
         const streamId = byName ? await this.streamIdForName(args.stream) : givenId;
         const result = await api.request<{ topics?: any[] }>("GET", `/users/me/${streamId}/topics`, `topics of stream ${streamId}`);
@@ -1112,7 +1178,7 @@ export class ZulipToolRuntime {
         const messageId = positiveIdArg("message_id", args.message_id);
         const emoji = await this.resolveEmoji(String(args.emoji_name ?? ""));
         const result = await api.requestAnswer("POST", `/messages/${messageId}/reactions`, emoji);
-        if (result.result === "error") throw new Error(result.msg ?? "Zulip refused the reaction");
+        if (result.result === "error") throw new AgentTextError(result.msg ?? "Zulip refused the reaction");
         return result;
       }
 
@@ -1120,7 +1186,7 @@ export class ZulipToolRuntime {
         const messageId = positiveIdArg("message_id", args.message_id);
         const emoji = await this.resolveEmoji(String(args.emoji_name ?? ""));
         const result = await api.requestAnswer("DELETE", `/messages/${messageId}/reactions`, emoji);
-        if (result.result === "error") throw new Error(result.msg ?? "Zulip refused removing the reaction");
+        if (result.result === "error") throw new AgentTextError(result.msg ?? "Zulip refused removing the reaction");
         return result;
       }
 
@@ -1171,7 +1237,7 @@ export class ZulipToolRuntime {
 
       case "fetch_history": {
         const channel = String(args.channel ?? "").trim().replace(/^#/, "");
-        if (!channel) throw new Error("channel is required");
+        if (!channel) throw new AgentTextError("channel is required");
         const target = await this.historyTarget(channel);
         const limit = clampInt(args.limit, 50, 1, 1000);
         const page = await fetchHistory(api, {
@@ -1196,7 +1262,7 @@ export class ZulipToolRuntime {
 
       case "fetch_around": {
         const messageId = numberOrUndefined(args.message_id);
-        if (messageId === undefined) throw new Error("message_id must be a number");
+        if (messageId === undefined) throw new AgentTextError("message_id must be a number");
         const limit = clampInt(args.limit, 50, 1, 200);
         const page = await fetchAround(api, messageId, limit, this.messageIds.format(messageId));
         const anchor = page.messages.find((m) => m.id === messageId);
@@ -1221,19 +1287,32 @@ export class ZulipToolRuntime {
         let url: URL;
         try { url = parseZulipAttachmentUrl(String(args.path || ""), this.session.realm); }
         catch (error) {
-          if (error instanceof TypeError) throw new Error("Invalid attachment path: use a /user_uploads/ path or an absolute /user_uploads/ URL on the configured realm.");
-          throw error;
+          if (error instanceof TypeError) throw new AgentTextError("Invalid attachment path: use a /user_uploads/ path or an absolute /user_uploads/ URL on the configured realm.");
+          throw error instanceof Error ? new AgentTextError(error.message) : error;
         }
 
+        if (this.gate) await this.requireAttachedTo(positiveIdArg("message_id", args.message_id), url);
         const headers: Record<string, string> = {};
         if (this.session.authHeader) headers["Authorization"] = this.session.authHeader;
         const name = decodeURIComponent(url.pathname.split("/").pop() || "attachment");
-        return toFetchResult(await fetchAttachmentBytes(url.toString(), name, { headers }));
+        return toFetchResult(await ownWords(() => fetchAttachmentBytes(url.toString(), name, { headers })));
       }
 
       default:
-        throw new Error(`Unknown tool: ${name}`);
+        throw new AgentTextError(`Unknown tool: ${name}`);
     }
+  }
+
+  private async requireAttachedTo(messageId: number, url: URL): Promise<void> {
+    const { message } = await this.api.request<{ message?: any }>("GET", `/messages/${messageId}`, `reading message ${this.messageIds.format(messageId)}`, { apply_markdown: false });
+    const attached = message?.id === messageId && extractZulipAttachments(String(message.content ?? "")).some(({ path }) => {
+      try {
+        return parseZulipAttachmentUrl(path, this.session.realm).href === url.href;
+      } catch {
+        return false;
+      }
+    });
+    if (!attached) throw new StreamPolicyError("attachment not in message");
   }
 
   private emojiCache: { at: number; emoji: Record<string, { id: string; name: string; deactivated?: boolean }> } | null = null;
@@ -1249,7 +1328,7 @@ export class ZulipToolRuntime {
 
   private async resolveEmoji(raw: string): Promise<{ emoji_name: string; emoji_code?: string; reaction_type: string }> {
     const name = raw.trim().replace(/^:|:$/g, "");
-    if (!name) throw new Error("emoji_name is required");
+    if (!name) throw new AgentTextError("emoji_name is required");
     try {
       const realm = Object.values(await this.realmEmoji()).find((e) => e.name === name && !e.deactivated);
       if (realm) return { emoji_name: name, emoji_code: realm.id, reaction_type: "realm_emoji" };
@@ -1280,9 +1359,9 @@ export class ZulipToolRuntime {
     if (byName.length === 1) return byName[0].user_id;
     if (byName.length > 1) {
       const options = byName.map((u: any) => `${u.full_name} <${u.email}> (id ${u.user_id})`).join("; ");
-      throw new Error(`"${q}" matches ${byName.length} users — pass an id or email instead: ${options}`);
+      throw new AgentTextError(`"${q}" matches ${byName.length} users — pass an id or email instead: ${options}`);
     }
-    throw new Error(`No user matches "${q}" (by full name, email, or id). Use find_user to search.`);
+    throw new AgentTextError(`No user matches "${q}" (by full name, email, or id). Use find_user to search.`);
   }
 
   listResources(): ResourceDescriptor[] {
@@ -1301,7 +1380,7 @@ export class ZulipToolRuntime {
       },
     ];
 
-    for (const channel of this.monitoredChannels.keys()) {
+    for (const channel of this.visibleMonitored().keys()) {
       resources.push({
         uri: `zulip://channel/${channel}/unread`,
         name: `Zulip #${channel} - Unread Messages`,
@@ -1314,8 +1393,12 @@ export class ZulipToolRuntime {
   }
 
   async readResource(uri: string): Promise<ResourceContents> {
+    return this.gate ? this.gate.run(() => this.readScopedResource(uri)) : this.readScopedResource(uri);
+  }
+
+  private async readScopedResource(uri: string): Promise<ResourceContents> {
     const api = this.api;
-    const monitoredChannels = this.monitoredChannels;
+    const monitoredChannels = this.visibleMonitored();
 
     if (uri === "zulip://unread/summary") {
       let totalUnread = 0;
@@ -1328,7 +1411,7 @@ export class ZulipToolRuntime {
             anchor: "newest",
             num_before: 50,
             num_after: 0,
-            narrow: [["stream", channelName]],
+            narrow: [["stream", this.monitoredOperand(channelName)]],
           });
 
           const unread = result.messages.filter((msg: any) => msg.id > state.lastReadMessageId);
@@ -1339,7 +1422,7 @@ export class ZulipToolRuntime {
           }
         } catch (error) {
           partial = true;
-          channelSummaries.push(`Unread state unknown for #${channelName}: ${agentSafeError(error).message}`);
+          channelSummaries.push(`Unread state unknown for #${channelName}: ${this.errorText(error)}`);
         }
       }
 
@@ -1377,7 +1460,7 @@ export class ZulipToolRuntime {
           anchor: "newest",
           num_before: 50,
           num_after: 0,
-          narrow: [["stream", channelName]],
+          narrow: [["stream", this.monitoredOperand(channelName)]],
         });
 
         const unread = result.messages.filter((msg: any) => msg.id > state.lastReadMessageId);
@@ -1389,10 +1472,10 @@ export class ZulipToolRuntime {
 
         return { contents: [{ uri, mimeType: "text/plain", text }] };
       } catch (error) {
-        return { contents: [{ uri, mimeType: "text/plain", text: `Error checking #${channelName}: ${agentSafeError(error).message}` }] };
+        return { contents: [{ uri, mimeType: "text/plain", text: `Error checking #${channelName}: ${this.errorText(error)}` }] };
       }
     }
 
-    throw new Error(`Unknown resource: ${uri}`);
+    throw new AgentTextError(`Unknown resource: ${uri}`);
   }
 }

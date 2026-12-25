@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { contractEnv } from './env.ts';
 import { apis, newStream, uniqueName, until, type PlainApi } from './zulip.ts';
 import { StreamDirectory } from '../../src/stream-directory.ts';
+import { Subscriptions } from '../../src/subscriptions.ts';
 
 const env = contractEnv();
 const { user, bot } = apis(env);
@@ -12,6 +13,12 @@ const AS_THE_SERVER_REGISTERS = {
   all_public_streams: true,
   apply_markdown: false,
   client_capabilities: { notification_settings_null: false, bulk_message_deletion: true },
+};
+
+const AS_SUBSCRIBED_MODE_REGISTERS = {
+  ...AS_THE_SERVER_REGISTERS,
+  event_types: [...AS_THE_SERVER_REGISTERS.event_types, 'subscription'],
+  all_public_streams: false,
 };
 
 interface ZulipEvent {
@@ -233,6 +240,46 @@ test('C10: a private stream the bot is added to gives a stream event with op "cr
     );
     directory.applyEvent(deleted);
     assert.equal(directory.nameOf(id), undefined, 'the delete takes the stream out of the directory');
+  } finally {
+    await queue.close();
+  }
+});
+
+test('C11: with "subscription" among the event types, the registration answers with the bot\'s subscriptions, the same as GET /users/me/subscriptions, and not a public stream it isn\'t subscribed to', async () => {
+  const mine = await idOf(await newStream(env, 'c11'));
+  const other = uniqueName('c11-other');
+  await user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: other }] });
+  const otherId = await idOf(other);
+  const queue = await Queue.register(bot, AS_SUBSCRIBED_MODE_REGISTERS);
+  try {
+    const registered = new Subscriptions('subscribed');
+    assert.equal(registered.adopt(queue.answer.subscriptions), true, 'the server takes the list');
+    assert.deepEqual([registered.has(mine), registered.has(otherId)], [true, false]);
+    const read = new Subscriptions('subscribed');
+    assert.equal(read.adopt((await bot.ok('GET', 'users/me/subscriptions')).subscriptions), true, 'the server takes the list it reads itself');
+    assert.deepEqual(registered.ids().sort((a, b) => a - b), read.ids().sort((a, b) => a - b));
+  } finally {
+    await queue.close();
+  }
+});
+
+test('C12: the bot\'s being added to a stream and removed from it give subscription events that the server\'s own list follows', async () => {
+  const botId = await bot.myId();
+  const stream = uniqueName('c12');
+  await user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: stream }] });
+  const id = await idOf(stream);
+  const queue = await Queue.register(bot, AS_SUBSCRIBED_MODE_REGISTERS);
+  const names = (e: ZulipEvent) => (e.subscriptions ?? []).some((s: { stream_id: number }) => s.stream_id === id);
+  try {
+    const held = new Subscriptions('subscribed');
+    held.adopt(queue.answer.subscriptions);
+    assert.equal(held.has(id), false, 'not the bot\'s before it is added');
+    await user.ok('POST', 'users/me/subscriptions', { subscriptions: [{ name: stream }], principals: [botId] });
+    held.apply(await queue.next(`the add of stream ${id}`, (e) => e.type === 'subscription' && e.op === 'add' && names(e)), botId);
+    assert.equal(held.has(id), true);
+    await user.ok('DELETE', 'users/me/subscriptions', { subscriptions: [stream], principals: [botId] });
+    held.apply(await queue.next(`the removal of stream ${id}`, (e) => e.type === 'subscription' && e.op === 'remove' && names(e)), botId);
+    assert.equal(held.has(id), false);
   } finally {
     await queue.close();
   }

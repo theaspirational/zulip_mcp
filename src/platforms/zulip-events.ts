@@ -12,6 +12,7 @@ import type { PlatformSystemEvent, OnSystemEvent } from './adapter.js';
 import { isRefusal, LONG_TIMEOUT_MS, refusalFacts, refusalText, retryDelayMs, ZulipNoAnswer, type ZulipApi } from '../zulip-api.js';
 import type { StreamDirectory, ZulipStreamEvent } from '../stream-directory.js';
 import type { WidgetSubmessage } from '../polls.js';
+import type { ZulipSubscriptionEvent } from '../subscriptions.js';
 
 export interface ZulipEventMessage {
   id: number;
@@ -126,6 +127,14 @@ export interface ZulipEventLoopOptions {
   sleep?: (ms: number) => Promise<void>;
   pollTimeoutMs?: number;
   directory?: StreamDirectory;
+  membership?: QueueMembership;
+}
+
+export interface QueueMembership {
+  beforeRegister(): void;
+  lost(): void;
+  registered(subscriptions: unknown): Promise<void>;
+  onEvent(event: ZulipSubscriptionEvent): void;
 }
 
 const DEFAULT_BASE_BACKOFF_MS = 2000;
@@ -133,6 +142,7 @@ const DEFAULT_MAX_BACKOFF_MS = 60_000;
 const DEFAULT_DEGRADED_THRESHOLD = 3;
 
 export class ZulipEventLoop {
+  private membershipLost = false;
   private stopped = false;
   private queueId: string | null = null;
   private pendingGap: {
@@ -197,6 +207,26 @@ export class ZulipEventLoop {
     this.cancelSleep?.();
   }
 
+  get membershipInDoubt(): boolean {
+    return this.membershipLost;
+  }
+
+  loseMembership(): void {
+    if (!this.options.membership || this.membershipLost) return;
+    this.membershipLost = true;
+    this.options.membership.lost();
+  }
+
+  private async readMembership(subscriptions: unknown): Promise<void> {
+    this.membershipLost = false;
+    try {
+      await this.options.membership?.registered(subscriptions);
+    } catch (error) {
+      this.membershipLost = true;
+      throw error;
+    }
+  }
+
   private async pollLoop(
     api: ZulipApi,
     onMessage: OnZulipMessage,
@@ -216,9 +246,12 @@ export class ZulipEventLoop {
     // `stream` events, and the stream list the registration answers with
     // for them, keep the stream directory: the list's place among the events
     // is this queue's first event id.
-    const registration = await api.requestAnswer<{ queue_id?: unknown; last_event_id: number; streams?: unknown }>('POST', '/register', {
-      event_types: ['message', 'reaction', 'update_message', 'delete_message', 'stream', ...(onSubmessage ? ['submessage'] : [])],
-      all_public_streams: true,
+    const membership = this.options.membership;
+    this.membershipLost = membership !== undefined;
+    membership?.beforeRegister();
+    const registration = await api.requestAnswer<{ queue_id?: unknown; last_event_id: number; streams?: unknown; subscriptions?: unknown }>('POST', '/register', {
+      event_types: ['message', 'reaction', 'update_message', 'delete_message', 'stream', ...(onSubmessage ? ['submessage'] : []), ...(membership ? ['subscription'] : [])],
+      all_public_streams: membership === undefined,
       apply_markdown: false,
       client_capabilities: { notification_settings_null: false, bulk_message_deletion: true },
     }, { needsSelfId: false });
@@ -237,6 +270,8 @@ export class ZulipEventLoop {
     let lastEventId = registration.last_event_id;
     if (Array.isArray(registration.streams)) this.directory?.registration(registration.streams);
     else if (this.directory) console.error('[zulip-mcp] the event queue registration carried no stream list; the stream directory learns streams from stream list reads only');
+    await this.readMembership(registration.subscriptions);
+    if (this.stopped) return;
 
     console.error(`Zulip event queue registered: ${this.queueId}`);
 
@@ -282,6 +317,7 @@ export class ZulipEventLoop {
         }
 
         if (isRefusal(response) || !Array.isArray(response.events)) {
+          this.loseMembership();
           this.consecutiveFailures++;
           const facts = isRefusal(response) ? refusalFacts(response) : {};
           const delay = retryDelayMs(this.backoffDelay(this.consecutiveFailures), facts.retryAfterSeconds);
@@ -301,6 +337,10 @@ export class ZulipEventLoop {
           continue;
         }
 
+        if (this.membershipLost) {
+          await this.readMembership(undefined);
+          if (this.stopped) return;
+        }
         this.maybeEmitRecovered(onSystemEvent);
         this.consecutiveFailures = 0;
 
@@ -310,6 +350,11 @@ export class ZulipEventLoop {
 
           if (event.type === 'stream') {
             this.directory?.applyEvent(event as ZulipStreamEvent);
+            continue;
+          }
+
+          if (event.type === 'subscription') {
+            membership?.onEvent(event as ZulipSubscriptionEvent);
             continue;
           }
 
@@ -425,6 +470,7 @@ export class ZulipEventLoop {
         }
       } catch (error: unknown) {
         if (this.stopped) return;
+        this.loseMembership();
 
         let errMsg = error instanceof ZulipNoAnswer
           ? error.kind === 'no-self-id' ? `the bot's user ID is not yet available${error.status === undefined ? '' : ` (HTTP ${error.status})`}; polling retries automatically`

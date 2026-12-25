@@ -207,6 +207,7 @@ are likely to touch:
 | `ZULIP_UPLOAD_MAX_BYTES` | realm's cap, else 25 MiB | Per-file ceiling for outbound uploads; the realm's `max_file_upload_size_mib` is read at start. A message carries at most 10 files within 4× this |
 | `AGENT_TIMEZONE`, `AGENT_TIMESTAMP_STYLE` | system, `full` | Agent-visible time on every message line: delivery, `<missed>`, injected history, `fetch_history` |
 | `MCPL_CONTEXT_POSITION` | `beforeUser` | The position the `zulip.context` injection is declared at: `beforeUser` or `afterUser` (see *MCPL host*) |
+| `ZULIP_STREAMS_MODE` | `list` | `list`, `subscribed` or `public`: which streams the agent may read and hear (see *Stream scope modes*). Any other value stops the server at start |
 | `ZULIP_POLLS` | off | `1` turns on the poll tools and vote notifications (see *Polls*) |
 | `MCPL_ENABLED` | true | `false` forces plain-MCP mode even for MCPL hosts |
 
@@ -542,6 +543,46 @@ repaired. At start there is no last-known-good, so a file that exists but
 cannot be parsed is a startup failure — as is one that cannot be created —
 not a run on the env seed (which, unset, means everything). Repair the
 file, or remove it to re-seed from the environment.
+
+### Stream scope modes
+
+`ZULIP_STREAMS_MODE` says which streams the agent may read and hear. It is read
+once, at start.
+
+- `list`, the default: the `streams` allowlist decides what is delivered, and
+  the tools read whatever the bot can.
+- `public`: the `streams` allowlist is ignored. Mutes and `dmUsers` still hold.
+  Zulip doesn't promise the bot every event of a public stream it isn't
+  subscribed to.
+- `subscribed`: the agent reads and hears only streams the bot is subscribed to
+  now, less those off the allowlist and those muted. This covers every tool,
+  resource, channel request, notification and injected context.
+
+In `subscribed` mode:
+
+- Until the bot's subscriptions are known, no stream can be read. Messages that
+  arrive while they are being read again are held, and delivered afterwards.
+  Only messages are: a reaction, edit, move, deletion or poll vote in a stream
+  is dropped if its turn comes in that time. The same goes for the time when
+  polls for events fail, and after a `listen` or `unlisten` that Zulip accepted
+  when the subscriptions can't be read again.
+- Muting a stream closes it to the agent without forgetting it: once unmuted,
+  a plain answer goes to the topic it would have gone to before.
+- When the bot loses a stream, reads of it are refused at once, also those
+  under way. The host is told the channel is gone, and the server forgets its
+  watermark, tallies, monitoring and cached messages. Getting the stream back
+  starts it afresh and announces its channel.
+- `channels/open` never subscribes the bot; `listen` still does.
+- `fetch_attachment` needs the `message_id` of a message that carries the file.
+- A message moved to a stream the agent wasn't given is reported as deleted,
+  without saying where it went.
+- An error shows Zulip's code and HTTP status, not its text.
+- Sending is not confined: `send_message` to a named stream works wherever the
+  bot may post, unless it replies or links to a message the agent can't read.
+
+`filters_get` reports the mode when it is set, and in `subscribed` mode the
+streams that are readable now. [Read boundaries](docs/stream-read-emissions.md)
+lists every way out for stream content and what guards it.
 
 ## Tools
 

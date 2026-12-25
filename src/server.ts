@@ -42,7 +42,10 @@ import type { AttachmentRef } from './content.js';
 import { agentLineTimeFormatter } from './timezone.js';
 import { CapabilityGrant } from './grant.js';
 import { StateTracker } from './state.js';
-import type { ChangeEntry, IncomingEntry, MessageChangeEvent, PlatformAdapter, PlatformSystemEvent, PollVoteEntry, PollVoteEvent, ReactionEvent } from './platforms/adapter.js';
+import { AgentTextError, StreamPolicyError } from './refusals.js';
+import type { ReadStamp, StreamReadGate } from './stream-read-gate.js';
+import { READ_REFUSED, subscribedError } from './tool-errors.js';
+import type { ChangeEntry, ChannelHistoryPage, ChannelHistoryQuery, IncomingEntry, MessageChangeEvent, PlatformAdapter, PlatformSystemEvent, PollVoteEntry, PollVoteEvent, ReactionEvent } from './platforms/adapter.js';
 import { messageLineHead } from './message-line.js';
 import { CHAT_TAGS } from '@animalabs/mcpl-core';
 import type { ReactionSummary } from './history.js';
@@ -77,6 +80,12 @@ const ATTACHMENT_DEADLINE_MS = 15_000;
 const READ_RETRY_FIRST_MS = 2_000;
 const READ_RETRY_MAX_MS = 60_000;
 const READ_WAIT_LINE_MS = 90_000;
+const MEMBERSHIP_WAIT_MS = 5_000;
+const DOUBT_CHECK_MS = 1_000;
+const DOUBT_RETRIES = 5;
+
+const NEEDS_MEMBERSHIP: ReadonlySet<string> = new Set(['tools/call', 'resources/list', 'resources/read', method.CONTEXT_BEFORE_INFERENCE,
+  method.CHANNELS_LIST, method.CHANNELS_OPEN, method.CHANNELS_PUBLISH, method.CHANNELS_ACKNOWLEDGE]);
 
 export interface ZulipMcplServerOptions {
   messageIds?: MessageIds;
@@ -98,6 +107,7 @@ export interface ZulipMcplServerOptions {
   readRetryWait?: (ms: number) => Promise<void>;
   now?: () => number;
   directory?: StreamDirectory;
+  gate?: StreamReadGate;
 }
 
 interface GapTally {
@@ -112,7 +122,7 @@ interface GapRead {
 
 interface DeliveryWriter {
   readonly delivery: DeliveryState;
-  readonly channels: Pick<ChannelManager, 'noteConversation' | 'onIncomingMessage' | 'followMove'>;
+  readonly channels: Pick<ChannelManager, 'noteConversation' | 'onIncomingMessage' | 'followMove' | 'purgeWithdrawn'>;
 }
 
 type Ctx = JobContext<DeliveryWriter>;
@@ -125,6 +135,7 @@ interface HistoryRead {
   complete: boolean;
   scannedThrough: number | null;
   unverifiedMessageIds: number[];
+  read?: ReadStamp;
 }
 
 interface CatchUpPass {
@@ -152,7 +163,7 @@ export class ZulipMcplServer {
   readonly adapters: Map<string, PlatformAdapter>;
   readonly grant: CapabilityGrant;
   readonly manifestTracker: ManifestTracker;
-  readonly channelManager: Omit<ChannelManager, 'noteConversation' | 'onIncomingMessage' | 'followMove'>;
+  readonly channelManager: Omit<ChannelManager, 'noteConversation' | 'onIncomingMessage' | 'followMove' | 'purgeWithdrawn'>;
   readonly contextProvider: ContextProvider;
   readonly delivery: DeliveryReader;
   readonly directory: StreamDirectory;
@@ -179,6 +190,10 @@ export class ZulipMcplServer {
   private readonly attributeDelivery: boolean;
   private readonly announceTimeoutMs: number;
   private readonly filters: FiltersPlane | null;
+  private readonly gate: StreamReadGate | null;
+  private readonly withdrawnKeys = new Set<ChannelKey>();
+  private shownIds: ReadonlySet<number> | null = null;
+  private newlyGiven: Promise<RegisterAdditionalResult> | null = null;
   private renamedUnannounced = new Map<ChannelKey, { from: string; to: string }>();
   private toldAgent = new Map<ChannelKey, string>();
   private reconciling = false;
@@ -199,11 +214,20 @@ export class ZulipMcplServer {
     this.attributeDelivery = options.attributeDelivery !== false;
     this.announceTimeoutMs = options.announceTimeoutMs ?? ANNOUNCE_TIMEOUT_MS;
     this.filters = options.filters ?? null;
+    this.gate = options.gate ?? null;
     this.directory = options.directory ?? new StreamDirectory();
-    this.ids = new ChannelIds(this.directory, (why) => this.adapter.refreshStreams?.(why) ?? Promise.resolve());
+    this.ids = new ChannelIds(this.directory, (why) => this.adapter.refreshStreams?.(why) ?? Promise.resolve(), this.gate ?? undefined);
     const delivery = new DeliveryState(options.stateDir ?? null, options.sessionId ?? 'default', this.directory);
     this.delivery = delivery;
     this.directory.onChange((change) => this.onDirectoryChange(change));
+    let known = this.gate?.known === true;
+    this.gate?.onChange(() => {
+      const settled = !known && this.gate!.known;
+      known = this.gate!.known;
+      this.purgeWithdrawn();
+      this.announceGiven();
+      if (settled) this.enterHeldReads(true);
+    });
     this.filters?.onChange((next, prev) => {
       const before = new Set(prev.streams ?? []);
       const widened = !next.streams || (next.streams ?? []).some((name) => prev.streams && !before.has(name));
@@ -255,12 +279,17 @@ export class ZulipMcplServer {
     this.makeLanes = () => new Lanes(writer, moments, { maxWaitingMessages: options.maxWaitingMessages ?? MAX_WAITING_MESSAGES });
     this.contextProvider = new ContextProvider(this.channelManager, this.grant, options.contextHistorySize, {
       excludeChannel: (key) => this.isMuted(key) || !this.isAllowed(key),
+      ...(this.gate ? { recorded: async (read) => {
+        const { value, read: stamp } = await this.gate!.record([], read);
+        return { value, holds: () => this.gate!.holds(stamp) };
+      } } : {}),
     });
     this.tools.onSent = (sent) => this.stateTracker.recordSent(sent.messageId, sent.channelId, sent.content);
     this.adapter.onSent = (sent) => this.stateTracker.recordSent(sent.messageId, sent.channelId, sent.content);
     // A stream `listen` just subscribed the bot to is registered at once, so
     // the host can open it without waiting for a message or a refresh (#20).
     this.tools.onSubscribed = (streams) => this.registerSubscribed(streams);
+    if (this.gate) this.tools.onSubscriptionChanged = () => this.adapter.subscriptionsChanged?.() ?? Promise.resolve(true);
     // A deletion made through the tool surface echoes back as a delete event
     // without an actor; the adapter recognises its own.
     this.tools.onDeleted = (messageId) => this.adapter.noteSelfDeleted?.(Number(messageId));
@@ -296,6 +325,9 @@ export class ZulipMcplServer {
 
   private beginConnection(): void {
     this.directory.restart(this.delivery.directoryCopy());
+    this.gate?.subscriptions.invalidate();
+    this.shownIds = null;
+    this.newlyGiven = null;
     this.grant.reset();
     this.channelManager.reset();
     this.toldAgent.clear();
@@ -432,7 +464,8 @@ export class ZulipMcplServer {
     this.lanes?.lane(key).host(async (ctx) => {
       if (conn.isClosed) return;
       try {
-        const result = await serve(ctx);
+        if (this.gate) await this.membershipSettled(req.method);
+        const result = this.gate ? await this.gate.run(async () => serve(ctx)) : await serve(ctx);
         if (!conn.isClosed) conn.sendResponse(req.id, result);
       } catch (err) {
         if (!conn.isClosed) this.answerError(conn, req, err);
@@ -467,6 +500,9 @@ export class ZulipMcplServer {
   }
 
   private async start(conn: McplConnection, lanes: Lanes<DeliveryWriter>, openLanes: () => void): Promise<void> {
+    await this.gate?.subscriptions.whenKnown();
+    if (conn.isClosed) return;
+    if (this.gate) this.shownIds = this.allowedIds();
     try {
       await this.channelManager.registerChannels();
     } catch (error) {
@@ -563,6 +599,7 @@ export class ZulipMcplServer {
   private async handleRequest(conn: McplConnection, req: JsonRpcRequest): Promise<void> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     try {
+      if (this.gate) await this.membershipSettled(req.method);
       switch (req.method) {
         case 'ping':
           conn.sendResponse(req.id, {});
@@ -570,7 +607,7 @@ export class ZulipMcplServer {
 
         case 'tools/list':
           // MCPL RFC-008: each tool carries its class in _meta['mcpl/class'].
-          conn.sendResponse(req.id, { tools: withToolClasses(idToolDefinitions(toolDefinitionsFor({ polls: this.tools.polls }), this.messageIds)) });
+          conn.sendResponse(req.id, { tools: withToolClasses(idToolDefinitions(toolDefinitionsFor({ polls: this.tools.polls, subscribed: this.gate !== null }), this.messageIds)) });
           break;
 
         case 'tools/call': {
@@ -589,8 +626,7 @@ export class ZulipMcplServer {
           try {
             conn.sendResponse(req.id, await this.tools.readResource(uri));
           } catch (error) {
-            const message = error instanceof Error ? agentSafeError(error).message : String(error);
-            throw new McplRpcError(-32602, `Failed to read resource: ${message}`);
+            throw new McplRpcError(-32602, `Failed to read resource: ${this.errorText(error)}`);
           }
           break;
         }
@@ -631,7 +667,7 @@ export class ZulipMcplServer {
 
         case method.CHANNELS_LIST:
           this.requireMcpl();
-          conn.sendResponse(req.id, this.channelManager.listChannels());
+          conn.sendResponse(req.id, { channels: this.visibleDescriptors(this.channelManager.listChannels().channels) });
           break;
 
         case method.CHANNELS_OPEN: {
@@ -679,8 +715,8 @@ export class ZulipMcplServer {
             const context = error instanceof Error && error.message.startsWith(parserPrefix)
               ? 'channels/acknowledge' : `channels/acknowledge (messageId=${describe(ack.messageId)})`;
             conn.sendResponse(req.id, { acknowledged: false, reason: this.messageIds.mode === 'legacy' && !(error instanceof ZulipNoAnswer)
-              ? agentSafeError(error).message
-              : `${context}: ${agentSafeError(error).message}` });
+              ? this.errorText(error)
+              : `${context}: ${this.errorText(error)}` });
           }
           break;
         }
@@ -713,7 +749,7 @@ export class ZulipMcplServer {
     }
     const e = agentSafeError(err, false);
     if (!hasLoggedDiagnostic(err)) console.error(`[zulip-mcp] handleRequest error: method=${req.method}`, err);
-    conn.sendError(req.id, -32603, e.message);
+    conn.sendError(req.id, -32603, this.gate ? subscribedError(err, READ_REFUSED) : e.message);
   }
 
   private async handleNotification(conn: McplConnection, notif: JsonRpcNotification): Promise<void> {
@@ -788,6 +824,7 @@ export class ZulipMcplServer {
     params = this.parseOpenCursor(params);
     // Opening a channel is proof the host knows it — the only proof available
     // when the answer to its announcement cannot reach us (#20 review).
+    if (this.gate && !isDmKey(key)) this.gate.assert(streamIdOfKey(key));
     this.channelManager.confirmAnnounced(descriptor.id);
     const result: ChannelsOpenResult = { channel: descriptor };
 
@@ -797,7 +834,7 @@ export class ZulipMcplServer {
       } catch (err) {
         throw new McplRpcError(
           ERR_CHANNEL_OPEN_FAILED,
-          `Cannot open ${descriptor.id}: ${agentSafeError(err).message}`,
+          `Cannot open ${descriptor.id}: ${this.errorText(err)}`,
           { channelId: descriptor.id },
         );
       }
@@ -898,11 +935,12 @@ export class ZulipMcplServer {
     return this.filters !== null && name !== null && this.filters.streamMuted(name);
   }
 
-  private isAllowed(key: ChannelKey, message?: KeyedMessage): boolean {
+  private isAllowed(key: ChannelKey, message?: KeyedMessage, read = message?.read): boolean {
+    if (this.gate && !(this.gate.holds(read) && (isDmKey(key) || this.gate.allowed(streamIdOfKey(key))))) return false;
     if (!this.filters) return true;
     if (!isDmKey(key)) {
       const name = this.streamNameOf(key);
-      return name !== null && this.filters.streamAllowed(name);
+      return name !== null && this.filters.streamAllowed(name, streamIdOfKey(key)!);
     }
     const sender = message ? senderOf(message) : null;
     if (sender) return this.senderAllowed(sender);
@@ -919,8 +957,124 @@ export class ZulipMcplServer {
   private mayDeliver(message: KeyedMessage): boolean {
     if (!this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) return false;
     const meta = (typeof message.metadata === 'object' && message.metadata !== null ? message.metadata : {}) as Record<string, unknown>;
-    if (meta.system === true) return true;
+    if (meta.system === true) return this.readable(message);
     return !this.isMuted(message.key) && this.isAllowed(message.key, message);
+  }
+
+  private readable(message: KeyedMessage): boolean {
+    return this.gate === null || (this.gate.holds(message.read) && (isDmKey(message.key) || this.gate.allowed(streamIdOfKey(message.key))));
+  }
+
+  private errorText(error: unknown): string {
+    const message = error instanceof Error ? agentSafeError(error).message : String(error);
+    return this.gate ? subscribedError(error, READ_REFUSED).replace(/^Error: /, '') : message;
+  }
+
+  private inDoubt(key: ChannelKey): boolean {
+    return this.gate !== null && !this.gate.known && !isDmKey(key);
+  }
+
+  private ownEpoch(key: ChannelKey, read: ReadStamp | undefined): number | undefined {
+    return read?.find(([id]) => id === streamIdOfKey(key))?.[1];
+  }
+
+  private withdrawnSince(key: ChannelKey, read: ReadStamp | undefined): boolean {
+    return this.gate !== null && !isDmKey(key) && !this.gate.survives(streamIdOfKey(key)!, this.ownEpoch(key, read));
+  }
+
+  private worthRereading(key: ChannelKey, read: ReadStamp | undefined): boolean {
+    if (this.gate === null || this.withdrawnSince(key, read)) return false;
+    return !this.gate.holds(read) || this.inDoubt(key);
+  }
+
+  private refuse(w: DeliveryWriter, key: ChannelKey, id: number, read: ReadStamp | undefined): void {
+    if (!this.worthRereading(key, read)) return this.letGo(w, key, id);
+    w.delivery.hold(key, id, 'failed');
+    w.delivery.clearReplayed(key, [id]);
+    this.enterHeldReads(true);
+  }
+
+  private purgeWithdrawn(): void {
+    const gate = this.gate!;
+    if (!gate.known || !this.directory.isFilled) return;
+    const gone = (key: ChannelKey) => !isDmKey(key) && gate.withdrawn(streamIdOfKey(key)!);
+    this.adapter.purgeWithdrawn?.(gone);
+    this.tools.purgeWithdrawn((id) => gate.withdrawn(id));
+    for (const key of this.withdrawnKeys) if (!gone(key)) this.withdrawnKeys.delete(key);
+    const lanes = this.lanes;
+    if (!lanes) return;
+    const keys = new Set([...lanes.keys(), ...this.delivery.watermarkedChannels(), ...this.delivery.talliedChannels(),
+      ...this.delivery.lastOpenChannels(), ...this.delivery.heldChannels(), ...this.renamedUnannounced.keys()]);
+    for (const key of keys) {
+      if (!gone(key) || this.withdrawnKeys.has(key)) continue;
+      this.withdrawnKeys.add(key);
+      lanes.lane(key).host((ctx) => {
+        this.renamedUnannounced.delete(key);
+        for (const [id, changes] of this.changesOnTurn) {
+          const kept = changes.filter((change) => change.key !== key);
+          if (kept.length > 0) this.changesOnTurn.set(id, kept);
+          else this.changesOnTurn.delete(id);
+        }
+        ctx.w.channels.purgeWithdrawn(key);
+        ctx.w.delivery.purgeWithdrawn(key);
+        this.delivery.save();
+      });
+    }
+    if (this.ids.stale().length > 0) void this.reconcileHostIds();
+  }
+
+  private allowedIds(): Set<number> {
+    return new Set(this.directory.ids().filter((id) => this.gate!.allowed(id)));
+  }
+
+  private announceGiven(): void {
+    if (!this.gate!.known || this.shownIds === null) return;
+    const before = this.shownIds;
+    this.shownIds = this.allowedIds();
+    const names = [...this.shownIds].filter((id) => !before.has(id)).map((id) => this.directory.nameOf(id)!);
+    if (names.length > 0) this.newlyGiven = this.registerStreams(names);
+  }
+
+  private async membershipSettled(called: string): Promise<void> {
+    if (!this.gate || !NEEDS_MEMBERSHIP.has(called)) return;
+    if (this.mcplActive) return this.gate.subscriptions.whenKnown(MEMBERSHIP_WAIT_MS);
+    try {
+      await this.adapter.refreshSubscriptions?.();
+    } catch (err) {
+      logDiagnostic(err, "[zulip-mcp] reading the bot's subscriptions failed; stream reads are refused:");
+      this.gate.subscriptions.invalidate();
+    }
+  }
+
+  private visibleDescriptors(channels: ChannelDescriptor[]): ChannelDescriptor[] {
+    const gate = this.gate;
+    if (!gate) return channels;
+    return channels.filter((descriptor) => {
+      const key = this.ids.keyOfDescriptor(descriptor);
+      return key !== null && (isDmKey(key) || gate.given(streamIdOfKey(key)));
+    });
+  }
+
+  private visibleIds(channelIds: string[]): string[] {
+    const gate = this.gate;
+    if (!gate) return channelIds;
+    return channelIds.filter((id) => {
+      const key = this.channelManager.keyOfHeld(id);
+      return key !== null && (isDmKey(key) || gate.given(streamIdOfKey(key)));
+    });
+  }
+
+  private givenNames(names: string[]): string[] {
+    return this.gate ? names.filter((name) => this.gate!.given(this.directory.idOf(name))) : names;
+  }
+
+  private requireGiven(names: string[]): void {
+    if (!this.gate) return;
+    this.gate.requireKnown();
+    for (const name of names) {
+      const id = this.directory.idOf(name) ?? this.ids.renamed(name)?.id;
+      if (!this.gate.given(id)) throw new StreamPolicyError();
+    }
   }
 
   private accepted(w: DeliveryWriter, key: ChannelKey, id: number): boolean {
@@ -934,7 +1088,7 @@ export class ZulipMcplServer {
     let high = 0;
     for (const m of accepted) {
       const id = numericId(m);
-      if (id === null) continue;
+      if (id === null || this.withdrawnSince(key, m.read)) continue;
       moved = w.delivery.release(key, id) || moved;
       high = Math.max(high, id);
     }
@@ -956,7 +1110,7 @@ export class ZulipMcplServer {
 
   private notAccepted(w: DeliveryWriter, key: ChannelKey, id: number, status: 'failed' | 'rejected', message?: KeyedMessage): void {
     if (this.isMuted(key) || !this.isAllowed(key, message)) {
-      this.letGo(w, key, id);
+      this.refuse(w, key, id, message?.read);
     } else {
       w.delivery.hold(key, id, status);
     }
@@ -968,7 +1122,7 @@ export class ZulipMcplServer {
     for (const m of messages) {
       const id = numericId(m);
       if (id === null) continue;
-      if (this.isMuted(key) || !this.isAllowed(key, m)) {
+      if (!this.worthRereading(key, m.read) && (this.isMuted(key) || !this.isAllowed(key, m))) {
         moved = w.delivery.release(key, id) || moved;
       } else {
         w.delivery.hold(key, id, 'failed');
@@ -1003,7 +1157,7 @@ export class ZulipMcplServer {
       if (ready === null) {
         if (id === null) return;
         ctx.decide(id);
-        return this.letGo(ctx.w, key, id);
+        return this.refuse(ctx.w, key, id, this.gate && !isDmKey(key) ? this.gate.stampOf([streamIdOfKey(key)!], entry.epoch) : undefined);
       }
       const { message, newChannel } = ready;
       if (id !== null && (message.metadata as Record<string, unknown> | undefined)?.replyToSelf === true) ctx.w.delivery.verifyReply(key, id);
@@ -1030,7 +1184,7 @@ export class ZulipMcplServer {
 
     if (this.isMuted(key) || !this.isAllowed(key, message)) {
       ctx.decide(id);
-      return this.letGo(ctx.w, key, id);
+      return this.refuse(ctx.w, key, id, message.read);
     }
 
     // §6.7: a disabled zulip.messaging stops its traffic at once, incoming
@@ -1072,7 +1226,7 @@ export class ZulipMcplServer {
     }
 
     ctx.decide(id);
-    if (this.isMuted(key) || !this.isAllowed(key, message)) return this.letGo(ctx.w, key, id);
+    if (this.isMuted(key) || !this.isAllowed(key, message)) return this.refuse(ctx.w, key, id, message.read);
 
     if (this.deliverToOpen(ctx.w, key, message)) {
       if (gap) gap.tally.recovered++;
@@ -1081,6 +1235,7 @@ export class ZulipMcplServer {
 
     if (addressed) {
       const answered = (w: DeliveryWriter, delivered: boolean) => {
+        if (this.withdrawnSince(key, message.read)) return this.letGo(w, key, id);
         if (delivered) {
           w.channels.noteConversation(key, this.asLastSeen(key, message));
           if (this.accepted(w, key, id)) this.delivery.save();
@@ -1119,6 +1274,7 @@ export class ZulipMcplServer {
   private enterHeldReads(first = false): void {
     if (!this.lanes || this.lanes.allHeld || !this.conn || !this.mcplActive) return;
     for (const key of this.delivery.heldChannels()) {
+      if (this.inDoubt(key)) continue;
       const letGo = this.isMuted(key) || !this.isAllowed(key);
       if (!letGo && this.delivery.heldIds(key, { replayable: true }).length === 0) continue;
       const lane = this.lanes.lane(key);
@@ -1134,6 +1290,7 @@ export class ZulipMcplServer {
   }
 
   private async readHeld(r: Reading, key: ChannelKey, gap?: GapRead): Promise<Hand | void> {
+    if (this.inDoubt(key)) return;
     if (this.isMuted(key) || !this.isAllowed(key)) {
       return (ctx) => {
         const waiting = new Set(ctx.lane.waitingMessages());
@@ -1218,7 +1375,7 @@ export class ZulipMcplServer {
     const conn = this.conn;
     if (!conn || !this.mcplActive) return false;
     const channelId = this.ids.channelIdOf(message.key);
-    if (channelId === null) return false;
+    if (channelId === null || !this.readable(message)) return false;
     if (!this.grant.has('pushEvents') || !this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) {
       console.error(`[zulip-mcp] pushEvents not granted; dropping addressed message ${this.messageIds.format(message.messageId)} on closed ${channelId}`);
       return false;
@@ -1309,13 +1466,15 @@ export class ZulipMcplServer {
     quoteLookupBudget?: { remainingMs: number },
   ): Promise<HistoryRead> {
     const out: KeyedMessage[] = [];
+    const read: ReadStamp[number][] = [];
     const unverified = new Set<number>();
     let cursor = afterId;
     let complete = false;
     while (out.length < this.catchupLimit) {
       if (!r.reading) throw new Error(`a read of ${this.label(key)}'s history after its job gave the turn back`);
       const want = this.catchupLimit - out.length;
-      const page = await this.adapter.fetchHistory!(key, { limit: want, afterMessageId: String(cursor), quoteLookupBudget, timeoutMs: LONG_TIMEOUT_MS });
+      const page = await this.fetchPage(r, key, { limit: want, afterMessageId: String(cursor), quoteLookupBudget, timeoutMs: LONG_TIMEOUT_MS });
+      read.push(...(page.read ?? []));
       if (page.scannedThrough === null) {
         complete = true;
         break;
@@ -1339,7 +1498,7 @@ export class ZulipMcplServer {
         break;
       }
     }
-    return { messages: out, truncated: !complete, complete, scannedThrough: cursor > afterId ? cursor : null, unverifiedMessageIds: [...unverified].sort((a, b) => a - b) };
+    return { ...(this.gate ? { read } : {}), messages: out, truncated: !complete, complete, scannedThrough: cursor > afterId ? cursor : null, unverifiedMessageIds: [...unverified].sort((a, b) => a - b) };
   }
 
   private async readCatchUp(r: Reading, key: ChannelKey, read: CatchUpRead): Promise<Hand | void> {
@@ -1383,7 +1542,7 @@ export class ZulipMcplServer {
 
   private handCatchUp(ctx: Ctx, key: ChannelKey, read: CatchUpRead, pass: CatchUpPass, window?: { through: number; truncated: boolean }, second?: CatchUpPass): void {
     const { after, fetched } = pass;
-    if (ctx.ended || this.isMuted(key) || !this.isAllowed(key)) return;
+    if (ctx.ended || this.isMuted(key) || !this.isAllowed(key, undefined, fetched?.read)) return;
     if (!fetched) {
       read.onAttempt?.(ctx.w, Infinity);
       return;
@@ -1449,6 +1608,7 @@ export class ZulipMcplServer {
           ...(addressedCount === 0 ? [CHAT_TAGS.ambient] : []),
         ]),
       ],
+      ...(fetched.read ? { read: fetched.read } : {}),
       metadata: { missed: true, topic: undefined, mentioned: mentionCount > 0, replyToSelf: replyCount > 0, isDM: isDmKey(key) },
     };
     let offered = false;
@@ -1470,6 +1630,7 @@ export class ZulipMcplServer {
       if (read.onAttempt) ctx.w.delivery.markReplayed(key, shownIds);
     });
     const answered = (w: DeliveryWriter, ok: boolean) => {
+      if (this.withdrawnSince(key, fetched.read)) return;
       if (ok) {
         w.delivery.markReplayed(key, shownIds);
         w.delivery.advanceThrough(key, newestId, after);
@@ -1513,7 +1674,7 @@ export class ZulipMcplServer {
     if (scannedThrough === null) return;
     const ambient = fetched.messages.map(viewOf).filter((v) => !isAddressed(v));
     return (ctx) => {
-      if (!ctx.ended) ctx.w.delivery.backfillMissed(key, ambient, scannedThrough);
+      if (!ctx.ended && this.isAllowed(key, undefined, fetched.read)) ctx.w.delivery.backfillMissed(key, ambient, scannedThrough);
     };
   }
 
@@ -1522,6 +1683,7 @@ export class ZulipMcplServer {
    * lane reads the hole from history.
    */
   private onSystemEvent(event: PlatformSystemEvent): void {
+    if (this.gate) event = { kind: event.kind, text: `Zulip event delivery ${event.kind}; consult permitted channel history for continuity.`, metadata: { platform: this.adapter.type } };
     const lanes = this.lanes;
     const tally: GapTally = { recovered: 0, caughtUp: new Set() };
     if (event.kind !== 'gap' || !lanes || !this.adapter.fetchHistory) {
@@ -1618,8 +1780,26 @@ export class ZulipMcplServer {
     };
   }
 
+  private async outOfDoubt(r: Reading, key: ChannelKey): Promise<void> {
+    while (!r.ended && this.inDoubt(key)) await this.gate!.subscriptions.whenKnown(DOUBT_CHECK_MS);
+  }
+
+  private async fetchPage(r: Reading, key: ChannelKey, query: ChannelHistoryQuery): Promise<ChannelHistoryPage> {
+    for (let tries = 0; ; tries++) {
+      const since = this.gate?.checkpoint();
+      try {
+        return await this.adapter.fetchHistory!(key, query);
+      } catch (err) {
+        if (!(err instanceof StreamPolicyError) || tries >= DOUBT_RETRIES) throw err;
+        await this.outOfDoubt(r, key);
+        if (r.ended || !this.gate!.survives(streamIdOfKey(key)!, since) || !this.isAllowed(key)) throw err;
+      }
+    }
+  }
+
   private async fillRead(r: Reading, read: (r: Reading) => Promise<Hand | void>, tries = 0, since = this.now()): Promise<Hand | void> {
     const lane = r.lane;
+    if (this.inDoubt(lane.key)) await this.outOfDoubt(r, lane.key);
     let hand: Hand | void;
     try {
       hand = await read(r);
@@ -1662,6 +1842,7 @@ export class ZulipMcplServer {
       `Zulip isn't serving reads of the history of ${channels.join(', ')}, and they are tried again. ` +
         'A channel whose read waits is silent until Zulip answers it; its messages then arrive in order.',
       { kind: 'history-waiting', channels },
+      this.gate?.stampOf(keys.map(streamIdOfKey).filter((id) => id !== null)),
     ) ? 'open' : 'log';
   }
 
@@ -1672,13 +1853,13 @@ export class ZulipMcplServer {
     this.tellOpen('No channel waits for a read of its history from Zulip any more.', { kind: 'history-answered' });
   }
 
-  private tellOpen(text: string, metadata: Record<string, unknown>): boolean {
+  private tellOpen(text: string, metadata: Record<string, unknown>, read?: ReadStamp): boolean {
     const open = this.openKeys();
     if (open.length === 0 || !this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) {
       console.error(`[zulip-mcp] ${text} (${open.length === 0 ? 'no open channel to tell' : 'zulip.messaging is disabled'})`);
       return false;
     }
-    for (const key of open) this.channelManager.notifyChannel(key, text, metadata);
+    for (const key of open) this.channelManager.notifyChannel(key, text, metadata, read);
     return true;
   }
 
@@ -1719,8 +1900,9 @@ export class ZulipMcplServer {
   }
 
   private onDirectoryChange(change: DirectoryChange): void {
+    if (this.gate) this.gate.atOnce(() => this.rewriteFilters(change.renamed));
+    else if (this.mcplActive) this.rewriteFilters(change.renamed);
     if (!this.mcplActive) return;
-    this.rewriteFilters(change.renamed);
     for (const { id, from, to } of change.renamed) {
       const key = streamKey(id);
       console.error(`[zulip-mcp] Zulip stream ${id} was renamed #${from} -> #${to} (zulip:${from} -> zulip:${to})`);
@@ -1849,6 +2031,8 @@ export class ZulipMcplServer {
         closeIfWasOpen(key);
         console.error(`[zulip-mcp] stream ${streamIdOfKey(key)} is gone: the host no longer holds ${held}`);
       }
+      const back = this.gate ? removals.map(({ key }) => streamIdOfKey(key)!).filter((id) => this.gate!.allowed(id)) : [];
+      if (back.length > 0) this.newlyGiven = this.registerStreams(back.map((id) => this.directory.nameOf(id)!));
       this.delivery.save();
     } finally {
       release();
@@ -1893,7 +2077,7 @@ export class ZulipMcplServer {
   }
 
   private tellRemoved(key: ChannelKey, held: string): void {
-    if (!this.channelManager.isOpen(held) || this.toldAgent.get(key) === REMOVED_LINE) return;
+    if (this.gate || !this.channelManager.isOpen(held) || this.toldAgent.get(key) === REMOVED_LINE) return;
     this.channelManager.notifyChannel(key,
       `Zulip stream #${held.slice('zulip:'.length)} was archived, or this bot lost access to it. This channel is gone.`,
       { kind: 'stream-removed', channelId: held });
@@ -1902,7 +2086,7 @@ export class ZulipMcplServer {
 
   private oldIdNow(key: ChannelKey, oldName: string): string {
     const holder = this.directory.idOf(oldName);
-    return holder !== undefined && holder !== streamIdOfKey(key)
+    return holder !== undefined && holder !== streamIdOfKey(key) && (this.gate === null || this.gate.given(holder))
       ? `zulip:${oldName} now belongs to another stream, which took the name #${oldName}`
       : `zulip:${oldName} is gone`;
   }
@@ -1976,6 +2160,16 @@ export class ZulipMcplServer {
    * (§6.7). Plain MCP clients have no grant to consult.
    */
   private async callTool(name: string, args: Record<string, unknown>): Promise<ToolCallResult> {
+    if (!this.gate) return this.callGranted(name, args);
+    try {
+      return await this.gate.run(() => this.callGranted(name, args));
+    } catch (error) {
+      if (error instanceof McplRpcError) throw error;
+      return { content: [{ type: 'text' as const, text: subscribedError(error, READ_REFUSED) }], isError: true };
+    }
+  }
+
+  private async callGranted(name: string, args: Record<string, unknown>): Promise<ToolCallResult> {
     if (this.mcplActive) {
       if (!this.grant.has('tools')) throw capabilityDenied('tools');
       const owner = featureSetForTool(name);
@@ -1999,7 +2193,7 @@ export class ZulipMcplServer {
       return result;
     } catch (error) {
       const message = error instanceof Error ? agentSafeError(error).message : String(error);
-      return { content: [{ type: 'text' as const, text: `Error: ${message}` }], isError: true };
+      return { content: [{ type: 'text' as const, text: this.gate ? subscribedError(error) : `Error: ${message}` }], isError: true };
     }
   }
 
@@ -2027,6 +2221,15 @@ export class ZulipMcplServer {
   }
 
   private async registerSubscribed(streams: string[]): Promise<RegisterAdditionalResult> {
+    const already = await this.newlyGiven;
+    const result = await this.registerStreams(streams);
+    if (!already) return result;
+    const asked = new Set(streams.map((name) => `zulip:${name}`));
+    const both = (kind: 'announced' | 'local' | 'refused') => [...new Set([...already[kind].filter((id) => asked.has(id)), ...result[kind]])];
+    return { ...result, announced: both('announced'), local: both('local'), refused: both('refused') };
+  }
+
+  private async registerStreams(streams: string[]): Promise<RegisterAdditionalResult> {
     const empty: RegisterAdditionalResult = { announced: [], local: [], refused: [] };
     if (!this.conn || !this.mcplActive) {
       return { ...empty, reason: 'not connected to an MCPL host; channels are registered in MCPL mode only' };
@@ -2053,24 +2256,24 @@ export class ZulipMcplServer {
   }
 
   private requireFilters(): FiltersPlane {
-    if (!this.filters) throw new Error('No filters plane is configured on this server.');
+    if (!this.filters) throw new AgentTextError('No filters plane is configured on this server.');
     return this.filters;
   }
 
   private refuseFormerNames(names: string[]): void {
     if (!this.mcplActive) return;
     const renamed = names.flatMap((name) => {
-      const former = this.directory.formerOf(name);
+      const former = this.ids.renamed(name);
       return former ? [`Zulip stream #${name} was renamed #${former.current}.`] : [];
     });
-    if (renamed.length > 0) throw new Error(`${renamed.join(' ')} Nothing was written.`);
+    if (renamed.length > 0) throw new AgentTextError(`${renamed.join(' ')} Nothing was written.`);
   }
 
   private streamArg(value: unknown): string {
     const raw = String(value ?? '').trim().replace(/^#/, '');
-    if (!raw) throw new Error('channel is required');
+    if (!raw) throw new AgentTextError('channel is required');
     const name = raw.startsWith('zulip:') ? raw.slice('zulip:'.length) : raw;
-    if (isDmChannelId(`zulip:${name}`) || name.startsWith('dm:')) throw new Error('DM conversations cannot be muted or filtered by stream; use the dmUsers allowlist.');
+    if (isDmChannelId(`zulip:${name}`) || name.startsWith('dm:')) throw new AgentTextError('DM conversations cannot be muted or filtered by stream; use the dmUsers allowlist.');
     return name;
   }
 
@@ -2078,12 +2281,17 @@ export class ZulipMcplServer {
     switch (name) {
       case 'filters_get': {
         const plane = this.requireFilters();
+        this.gate?.requireKnown();
         const f = plane.current();
+        const { mode, configured, known } = plane.subscriptions;
+        const streams = this.directory.ids().filter((id) => this.gate?.allowed(id)).map((id) => ({ id, name: this.directory.nameOf(id)! })).sort((a, b) => a.id - b.id);
         return {
-          streams: f.streams ?? null,
+          streams: mode === 'public' || !f.streams ? null : this.givenNames(f.streams),
+          ...(configured ? { streamsMode: mode } : {}),
+          ...(this.gate ? { subscriptions: { mode, known, streams }, effectiveSubscribedStreams: streams } : {}),
           dmUsers: f.dmUsers ?? null,
-          mutedStreams: f.mutedStreams ?? [],
-          reactionChannels: f.reactionChannels ?? [],
+          mutedStreams: this.givenNames(f.mutedStreams ?? []),
+          reactionChannels: this.visibleIds(f.reactionChannels ?? []),
           plane: plane.planeStatus(),
           reactionSuppression: plane.suppressionStatus(),
           note: 'null = unrestricted. Filters gate delivery only; the bot must also be able to see a stream. ' +
@@ -2096,8 +2304,9 @@ export class ZulipMcplServer {
         const removeStreams = Array.isArray(args.removeStreams) ? args.removeStreams.map((s) => this.streamArg(s)) : [];
         const setDmUsers = Array.isArray(args.setDmUsers) ? args.setDmUsers.map(String) : undefined;
         if (addStreams.length === 0 && removeStreams.length === 0 && setDmUsers === undefined) {
-          throw new Error('Nothing to change: pass addStreams, removeStreams, and/or setDmUsers.');
+          throw new AgentTextError('Nothing to change: pass addStreams, removeStreams, and/or setDmUsers.');
         }
+        this.requireGiven([...addStreams, ...removeStreams]);
         this.refuseFormerNames([...addStreams, ...removeStreams]);
         let materialized = false;
         const result = plane.update((f) => {
@@ -2113,7 +2322,7 @@ export class ZulipMcplServer {
             for (const name of addStreams) if (!streams.includes(name)) streams.push(name);
             streams = streams.filter((name) => !removeStreams.includes(name));
             if (streams.length === 0) {
-              throw new Error(
+              throw new AgentTextError(
                 'Refusing to remove the last allowed stream: an empty allowlist means unrestricted, which would ' +
                   'deliver EVERY stream. Add another stream first, or mute streams to hear nothing from them.',
               );
@@ -2125,12 +2334,12 @@ export class ZulipMcplServer {
             ...(setDmUsers !== undefined ? { dmUsers: setDmUsers } : {}),
           };
         });
-        if (!result.ok) throw new Error(`filters_update refused: ${result.reason}`);
+        if (!result.ok) throw new AgentTextError(`filters_update refused: ${result.reason}`);
         const { added } = await this.applyFilterChange();
         return {
-          streams: result.filters.streams ?? null,
+          streams: result.filters.streams ? this.givenNames(result.filters.streams) : null,
           dmUsers: result.filters.dmUsers ?? null,
-          registered: added,
+          registered: this.visibleIds(added),
           note: [
             materialized ? 'The stream allowlist was unrestricted; it was materialized as the full current list before removing.' : null,
             setDmUsers !== undefined && (result.filters.dmUsers ?? null) === null ? 'dmUsers is now UNRESTRICTED (anyone may DM the bot).' : null,
@@ -2142,6 +2351,7 @@ export class ZulipMcplServer {
       case 'unmute_channel': {
         const plane = this.requireFilters();
         const stream = this.streamArg(args.channel);
+        this.requireGiven([stream]);
         this.refuseFormerNames([stream]);
         const mute = name === 'mute_channel';
         const result = plane.update((f) => {
@@ -2150,11 +2360,11 @@ export class ZulipMcplServer {
           else muted.delete(stream);
           return { ...f, mutedStreams: [...muted] };
         });
-        if (!result.ok) throw new Error(`${name} refused: ${result.reason}`);
+        if (!result.ok) throw new AgentTextError(`${name} refused: ${result.reason}`);
         return {
           channelId: `zulip:${stream}`,
           muted: mute,
-          mutedStreams: result.filters.mutedStreams ?? [],
+          mutedStreams: this.givenNames(result.filters.mutedStreams ?? []),
           note: mute
             ? 'Nothing from this stream reaches you now — not even mentions — and nothing is tallied. Persisted; reverse with unmute_channel.'
             : 'Messages from this stream reach you again by the usual rules (addressed messages always; ambient when the channel is open).',
@@ -2163,7 +2373,10 @@ export class ZulipMcplServer {
       case 'set_reaction_visibility': {
         const plane = this.requireFilters();
         const channelId = this.channelIdArg(args.channel);
-        if (!isDmChannelId(channelId)) this.refuseFormerNames([channelId.slice('zulip:'.length)]);
+        if (!isDmChannelId(channelId)) {
+          this.requireGiven([channelId.slice('zulip:'.length)]);
+          this.refuseFormerNames([channelId.slice('zulip:'.length)]);
+        }
         const visible = args.visible === true;
         const result = plane.update((f) => {
           const set = new Set(f.reactionChannels ?? []);
@@ -2171,7 +2384,7 @@ export class ZulipMcplServer {
           else set.delete(channelId);
           return { ...f, reactionChannels: [...set] };
         });
-        if (!result.ok) throw new Error(`set_reaction_visibility refused: ${result.reason}`);
+        if (!result.ok) throw new AgentTextError(`set_reaction_visibility refused: ${result.reason}`);
         return {
           channelId,
           visible,
@@ -2181,7 +2394,10 @@ export class ZulipMcplServer {
         };
       }
       case 'refresh_channels': {
-        const { visible, added, local, refused, reason } = await this.applyFilterChange({ retryRefused: true });
+        this.gate?.requireKnown();
+        const found = await this.applyFilterChange({ retryRefused: true });
+        const { visible, reason } = found;
+        const [added, local, refused] = [found.added, found.local, found.refused].map((ids) => this.visibleIds(ids));
         const notes: string[] = [];
         if (added.length > 0) notes.push(`Registered ${added.length} newly visible channel(s).`);
         if (local.length > 0) notes.push(`${local.length} channel(s) could not be announced to the host (${reason ?? 'no answer'}); they are usable here and will be re-announced.`);
@@ -2196,8 +2412,12 @@ export class ZulipMcplServer {
       case 'channel_missed': {
         const channelId = this.channelIdArg(args.channel);
         const answer = await this.ids.keyOf(channelId);
-        if ('refusal' in answer) throw new Error(answer.refusal);
+        if ('refusal' in answer) throw new AgentTextError(answer.refusal);
         const key = 'key' in answer ? answer.key : null;
+        if (this.gate && (key === null || !isDmKey(key))) {
+          this.gate.assert(key === null ? null : streamIdOfKey(key));
+          await this.turnOf(key!);
+        }
         const tally = key !== null ? this.delivery.tally(key) : undefined;
         const open = key !== null && this.channelManager.isKeyOpen(key);
         if (!tally) {
@@ -2225,9 +2445,14 @@ export class ZulipMcplServer {
     }
   }
 
+  private turnOf(key: ChannelKey): Promise<void> {
+    const lane = this.lanes?.lane(key);
+    return lane ? new Promise((resolve) => lane.answer(() => resolve())) : Promise.resolve();
+  }
+
   private channelIdArg(value: unknown): string {
     const raw = String(value ?? '').trim();
-    if (!raw) throw new Error('channel is required');
+    if (!raw) throw new AgentTextError('channel is required');
     return raw.startsWith('zulip:') ? raw : `zulip:${raw.replace(/^#/, '')}`;
   }
 
@@ -2286,6 +2511,7 @@ export class ZulipMcplServer {
       author: { id: ev.reactorId, name: ev.reactorName },
       timestamp: ev.timestamp.toISOString(),
       content: [{ type: 'text', text: line }],
+      ...(ev.read ? { read: ev.read } : {}),
       tags: [ev.action === 'add' ? CHAT_TAGS.reaction : CHAT_TAGS.reactionRemove],
       metadata: {
         reaction: true,
@@ -2330,7 +2556,7 @@ export class ZulipMcplServer {
 
   private onPollVote(ctx: Ctx, vote: PollVoteEvent, announce = true): void {
     if (ctx.ended || !this.mcplActive || !this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) return;
-    if (this.isMuted(vote.key) || !this.isAllowed(vote.key)) return;
+    if (this.isMuted(vote.key) || !this.isAllowed(vote.key, undefined, vote.read)) return;
     if (announce && vote.newChannel && this.ids.heldIdOf(vote.key) === undefined) {
       void this.channelManager.registerAdditional([vote.newChannel]);
       ctx.lane.enterFirst((c) => this.onPollVote(c, vote, false));
@@ -2358,6 +2584,7 @@ export class ZulipMcplServer {
       author: { id: vote.voterId, name: vote.voterName },
       timestamp: vote.timestamp.toISOString(),
       content: [{ type: 'text', text: `[poll vote] ${vote.voterName} ${verb} '${vote.optionText}' on poll ${this.messageIds.format(vote.pollId)} '${vote.question}'` }],
+      ...(vote.read ? { read: vote.read } : {}),
       tags: ['zulip:poll-vote', vote.onOwnMessage ? CHAT_TAGS.addressed : CHAT_TAGS.ambient],
       metadata,
     };
@@ -2367,7 +2594,7 @@ export class ZulipMcplServer {
 
   private reactionShown(ev: ReactionEvent): boolean {
     if (!this.filters || !this.filters.reactionsVisible(this.ids.freshIdOf(ev.key) ?? '')) return false;
-    if (this.isMuted(ev.key) || !this.isAllowed(ev.key)) return false;
+    if (this.isMuted(ev.key) || !this.isAllowed(ev.key, undefined, ev.read)) return false;
     if (this.filters.reactionSuppressed(ev.emoji, ev.emojiCode, ev.emojiType)) return false;
     return this.mcplActive && this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET);
   }
@@ -2388,6 +2615,7 @@ export class ZulipMcplServer {
     if (ev.kind === 'edit' && ev.replyToSelf === false && ev.replyToSelfVerified === true) ctx.w.delivery.forgetReply(ev.key, Number(ev.messageId));
     const authorId = Number(ev.authorId ?? NaN);
     const author = isDmKey(ev.key) && !ev.onOwnMessage && Number.isFinite(authorId) ? { id: authorId, email: ev.authorEmail ?? '' } : null;
+    if (this.gate && !this.gate.holds(ev.read)) return;
     if (this.isMuted(ev.key) || !(author ? this.senderAllowed(author) : this.isAllowed(ev.key))) return;
     if (silent || !this.mcplActive || !this.grant.isFeatureSetActive(MESSAGING_FEATURE_SET)) return;
     const addressed = ev.mentioned || ev.isDM || ev.replyToSelf === true;
@@ -2446,6 +2674,7 @@ export class ZulipMcplServer {
       author: { id: ev.authorId ?? 'unknown', name: ev.authorName ?? 'unknown author' },
       timestamp: ev.timestamp.toISOString(),
       content: [{ type: 'text', text: line }],
+      ...(ev.read ? { read: ev.read } : {}),
       // The same addressing tag a message carries, so a debounced or
       // tag-keyed policy sees an ambient change as ambient; the host folds
       // chat:mention / chat:reply / chat:dm into chat:addressed.
@@ -2509,6 +2738,7 @@ export class ZulipMcplServer {
       author: { id: ev.authorId ?? 'unknown', name: ev.authorName ?? 'unknown author' },
       timestamp: ev.timestamp.toISOString(),
       content: [{ type: 'text', text }],
+      ...(ev.read ? { read: ev.read } : {}),
       tags: [
         ev.mentioned ? CHAT_TAGS.mention : CHAT_TAGS.reply,
         ...(ev.authorEmail !== null ? [looksLikeBotEmail(ev.authorEmail) ? CHAT_TAGS.fromBot : CHAT_TAGS.fromHuman] : []),
@@ -2535,12 +2765,13 @@ export class ZulipMcplServer {
   private async registerChannelsWithHost(channels: ChannelDescriptor[]): Promise<ChannelsRegisterResult | undefined> {
     const conn = this.conn;
     if (!conn) throw new Error('not connected');
-    return (await this.outToHost(conn.sendRequest(method.CHANNELS_REGISTER, { channels }))) as ChannelsRegisterResult | undefined;
+    return (await this.outToHost(conn.sendRequest(method.CHANNELS_REGISTER, { channels: this.visibleDescriptors(channels) }))) as ChannelsRegisterResult | undefined;
   }
 
   private async channelsChangedWithHost(params: ChannelsChangedParams, timeoutMs = this.announceTimeoutMs): Promise<ChannelsRegisterResult | undefined> {
     const conn = this.conn;
     if (!conn) throw new Error('not connected');
+    if (params.added) params = { ...params, added: this.visibleDescriptors(params.added) };
     const answer = this.outToHost(conn.sendRequest(method.CHANNELS_CHANGED, params, timeoutMs));
     for (const descriptor of params.added ?? []) {
       const key = this.ids.keyOfDescriptor(descriptor);

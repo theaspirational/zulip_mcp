@@ -1,3 +1,5 @@
+import { AgentTextError } from './refusals.js';
+
 /** Agent boundary only. API calls, routing cursors and disk state remain numeric. */
 export type IdMode = 'legacy' | 'compat' | 'strict';
 const TAG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -28,7 +30,7 @@ export class MessageIds {
 
   parse(value: unknown, bare?: () => void, field = 'message_id'): number {
     const fail = (reason: string): never => {
-      throw new Error(`${field}=${describe(value)}: ${reason}. Nothing was written.`);
+      throw new AgentTextError(`${field}=${describe(value)}: ${reason}. Nothing was written.`);
     };
     const expected = this.mode === 'strict'
       ? `expected a tagged positive safe integer; use ${this.tag}:<n>`

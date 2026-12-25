@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createHash } from 'node:crypto';
+import { Subscriptions } from './subscriptions.js';
 
 export interface ZulipFilters {
   streams?: string[];
@@ -171,12 +172,14 @@ export class FiltersPlane {
   private poll: ReturnType<typeof setInterval> | null = null;
   private tracker: FiltersFilePollTracker | null = null;
   private readonly baseline: string[];
+  readonly subscriptions: Subscriptions;
 
   constructor(
     readonly path: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly options: { pollMs?: number } = {},
   ) {
+    this.subscriptions = new Subscriptions(env.ZULIP_STREAMS_MODE);
     this.effective = parseFiltersFromEnv(env);
     this.baseline = parseBaselineFromEnv(env);
   }
@@ -265,9 +268,15 @@ export class FiltersPlane {
     return { ok: true, filters: this.effective };
   }
 
-  streamAllowed(streamName: string): boolean {
+  streamGiven(streamName: string, streamId?: number): boolean {
     const allow = this.effective.streams;
+    if (this.subscriptions.mode === 'public') return true;
+    if (this.subscriptions.mode === 'subscribed' && (streamId === undefined || !this.subscriptions.has(streamId))) return false;
     return !allow || allow.includes(streamName);
+  }
+
+  streamAllowed(streamName: string, streamId?: number): boolean {
+    return this.streamGiven(streamName, streamId) && (this.subscriptions.mode !== 'subscribed' || !this.streamMuted(streamName));
   }
 
   streamMuted(streamName: string): boolean {

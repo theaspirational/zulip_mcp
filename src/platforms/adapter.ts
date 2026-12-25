@@ -6,6 +6,7 @@ import type {
 } from '@animalabs/mcpl-core';
 import type { ChannelKey, KeyedMessage } from '../channel-key.js';
 import type { ContextPosition } from '../feature-sets.js';
+import type { ReadStamp } from '../stream-read-gate.js';
 
 export interface SentRecord {
   messageId: string;
@@ -21,12 +22,14 @@ export type PublishResult = ChannelsPublishResult & { messageIds?: string[] };
  * to a topic.
  */
 export interface RoutingHints {
+  read?: ReadStamp;
   threadId?: string;
   metadata?: Record<string, unknown>;
 }
 
 export interface IncomingEntry {
   key: ChannelKey;
+  epoch?: number;
   messageId: string;
   ready(changes?: readonly ChangeEntry[]): Promise<{ message: KeyedMessage; newChannel?: ChannelDescriptor } | null>;
 }
@@ -56,6 +59,7 @@ export interface ReactionEvent {
   onOwnMessage: boolean;
   messageSnippet: string | null;
   timestamp: Date;
+  read?: ReadStamp;
 }
 
 export interface ReactionEntry extends ReactionEvent {
@@ -96,6 +100,7 @@ export interface MessageChangeEvent {
   isDM: boolean;
   onOwnMessage: boolean;
   timestamp: Date;
+  read?: ReadStamp;
 }
 
 export interface ChangeEntry {
@@ -123,6 +128,7 @@ export interface PollVoteEvent {
   onOwnMessage: boolean;
   timestamp: Date;
   newChannel?: ChannelDescriptor;
+  read?: ReadStamp;
 }
 
 export interface PollVoteEntry {
@@ -145,6 +151,7 @@ export interface ChannelHistoryPage {
   scannedThrough: number | null;
   reachedNewest: boolean;
   unverifiedMessageIds?: string[];
+  read?: ReadStamp;
 }
 
 export interface PlatformAdapter {
@@ -207,4 +214,9 @@ export interface PlatformAdapter {
   stopEvents(): void;
 
   refreshStreams?(why?: string, force?: boolean): Promise<void>;
+
+  refreshSubscriptions?(): Promise<void>;
+  subscriptionsChanged?(): Promise<boolean>;
+
+  purgeWithdrawn?(gone: (key: ChannelKey) => boolean): void;
 }

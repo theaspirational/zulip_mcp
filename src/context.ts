@@ -18,11 +18,13 @@ const POSITION_CAPABILITY: Record<ContextInjection['position'], string> = {
 
 export interface ContextProviderOptions {
   excludeChannel?: (key: ChannelKey) => boolean;
+  recorded?: <T>(read: () => Promise<T>) => Promise<{ value: T; holds: () => boolean }>;
 }
 
 export class ContextProvider {
   private historySize: number;
   private readonly excludeChannel: (key: ChannelKey) => boolean;
+  private readonly recorded: NonNullable<ContextProviderOptions['recorded']>;
 
   constructor(
     private channelManager: Pick<ChannelManager, 'getOpenChannels' | 'keyOfHeld' | 'adapterFor' | 'getChannel' | 'firstAdapterType'>,
@@ -32,6 +34,7 @@ export class ContextProvider {
   ) {
     this.historySize = historySize ?? DEFAULT_HISTORY_SIZE;
     this.excludeChannel = options.excludeChannel ?? (() => false);
+    this.recorded = options.recorded ?? (async (read) => ({ value: await read(), holds: () => true }));
   }
 
   /**
@@ -40,7 +43,7 @@ export class ContextProvider {
    * `userMessage: null` regardless (§10.1).
    */
   async handleBeforeInference(_params: ContextBeforeInferenceParams): Promise<ContextBeforeInferenceResult> {
-    const injections: ContextInjection[] = [];
+    const injections: { injection: ContextInjection; holds: () => boolean }[] = [];
     const contributingTypes = new Set<string>();
     const openChannels = this.channelManager.getOpenChannels();
 
@@ -53,11 +56,11 @@ export class ContextProvider {
       // authorizes each injection again at response-receipt (§5.4).
       if (!this.grant.isFeatureSetActive(`${adapter.type}.context`)) continue;
       try {
-        const fetched = await adapter.fetchContext(
+        const { value: fetched, holds } = await this.recorded(() => adapter.fetchContext(
           key,
           this.channelManager.getChannel(channelId),
           this.historySize,
-        );
+        ));
         if (fetched) {
           const injection: ContextInjection = { ...fetched, namespace: channelId };
           if (!this.grant.has(POSITION_CAPABILITY[injection.position])) {
@@ -67,7 +70,7 @@ export class ContextProvider {
             );
             continue;
           }
-          injections.push(injection);
+          injections.push({ injection, holds });
           contributingTypes.add(adapter.type);
         }
       } catch (error) {
@@ -81,7 +84,7 @@ export class ContextProvider {
 
     return {
       featureSet: `${type}.context`,
-      contextInjections: injections,
+      contextInjections: injections.filter(({ holds }) => holds()).map(({ injection }) => injection),
     };
   }
 }

@@ -132,6 +132,11 @@ export class DeliveryState {
     this.save();
   }
 
+  purgeWithdrawn(key: ChannelKey): void {
+    for (const byKey of [this.watermarks, this.missed, this.held, this.reached]) byKey.delete(key);
+    this.lastOpen.delete(key);
+  }
+
   directoryCopy(): DirectorySnapshot | null {
     return this.copy;
   }

@@ -37,6 +37,7 @@
     "build",
     "README.md",
     "docs/realm-ids.md",
+    "docs/stream-read-emissions.md",
     "LICENSE",
     "zuliprc.example"
   ],
